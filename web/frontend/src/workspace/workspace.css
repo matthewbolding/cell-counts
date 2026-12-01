@@ -311,3 +311,19 @@ dialog.ws-dialog .buttons { margin: 16px; }
 /* View > Show GPU Queue, inside the review screen. */
 .ws-queue-view { min-height: 0; overflow: auto; }
 .ws-queue-view[hidden] { display: none; }
+
+/* Region of interest: the samples marker, the waiting dot, the Region panel. */
+.ws-needs-region { display: flex; color: var(--state-connecting); }
+.ws-needs-region[hidden] { display: none; }
+.ws-needs-region svg { stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; }
+.dot.waiting { background: transparent; box-shadow: inset 0 0 0 1.5px var(--state-connecting); }
+.ws-region { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+.ws-region > *, .ws-region button { min-width: 0; }
+.ws-region[hidden] { display: none; }
+.ws-region-row { display: flex; align-items: center; gap: 6px; }
+.ws-region-row input[type="range"] { flex: 1 1 0; width: 0; min-width: 0; }
+.ws-brush-label { min-width: 52px; text-align: right; font-size: 12px; color: var(--text-muted); }
+.ws-region-buttons { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+.ws-region-status { margin: 4px 0 0; font-size: 12px; }
+.ws-region-status.unsaved { color: var(--state-connecting); font-weight: 600; }
+.ws-region .muted { margin-top: 6px; font-size: 12px; }

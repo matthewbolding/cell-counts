@@ -22,6 +22,7 @@ urlpatterns = [
     path("api/images/<uuid:image_id>/lock", api.image_lock, name="api_image_lock"),
     path("api/images/retry", api.retry_images, name="api_retry_images"),
     path("api/samples/<uuid:sample_id>/composite", api.sample_composite, name="api_composite"),
+    path("api/samples/<uuid:sample_id>/region", api.sample_region, name="api_sample_region"),
 
     re_path(r"^tiles/(?P<image_id>[0-9a-f-]{36})/(?P<rev>[0-9a-f]{12})/(?P<level>\d{1,2})/(?P<name>[0-9_]+\.png)$",
             api.tile, name="tile"),

@@ -3,10 +3,15 @@
 // the queries the review screen needs (hit test, rectangle/lasso selection,
 // counts). Hit-testing: the smallest cell whose outline contains the point wins;
 // failing that, the nearest centroid within 10 screen px.
+//
+// Filtered detections can outnumber real cells a hundred to one, so they're
+// hidden unless `showFiltered` is on: not drawn, not clickable, not selectable.
+// The server doesn't even send them until they're asked for (addFiltered); the
+// store still counts them, and numbers new cells after all of them.
 
 import { bboxOf, pointInAnyRing, pointInPolygon } from "./geometry";
 import { GridIndex } from "./spatialIndex";
-import type { Cell, CellStatus, Point, Rect } from "./types";
+import type { Cell, CellsResponse, CellStatus, Point, Rect } from "./types";
 
 export interface CellEntry {
   cell: Cell;
@@ -17,13 +22,34 @@ export interface CellEntry {
 export class CellStore {
   readonly imageId: string;
   version: number;
+  showFiltered = false;
   private readonly entries = new Map<number, CellEntry>();
   private readonly index = new GridIndex<CellEntry>();
+  /** Filtered cells the server hasn't sent yet (and how many of them were edited). */
+  private unloaded = { filtered: 0, edited: 0 };
+  private serverMaxId = 0;
 
-  constructor(imageId: string, version: number, cells: Cell[]) {
+  constructor(imageId: string, version: number, cells: Cell[], loaded?: Pick<CellsResponse, "show" | "counts" | "max_id">) {
     this.imageId = imageId;
     this.version = version;
     for (const cell of cells) this.insert(cell);
+    if (loaded) {
+      this.serverMaxId = loaded.max_id;
+      if (loaded.show === "kept") {
+        this.unloaded = { filtered: loaded.counts.filtered, edited: loaded.counts.filtered_edited };
+      }
+    }
+  }
+
+  /** Whether some filtered cells are still on the server only. */
+  get filteredUnloaded(): boolean {
+    return this.unloaded.filtered > 0;
+  }
+
+  /** The filtered cells, fetched when they're first shown. */
+  addFiltered(cells: Cell[]): void {
+    for (const cell of cells) if (!this.entries.has(cell.id)) this.insert(cell);
+    this.unloaded = { filtered: 0, edited: 0 };
   }
 
   get size(): number {
@@ -70,24 +96,27 @@ export class CellStore {
     return Array.from(this.entries.values());
   }
 
+  /** The cells you can see and click in a region: filtered ones only when shown. */
   query(rect: Rect): CellEntry[] {
-    return this.index.query(rect);
+    const found = this.index.query(rect);
+    return this.showFiltered ? found : found.filter((e) => e.cell.status === "kept");
   }
 
   maxId(): number {
-    let max = 0;
+    let max = this.serverMaxId;
     for (const id of this.entries.keys()) if (id > max) max = id;
     return max;
   }
 
   counts(): { kept: number; filtered: number; total: number; edited: number } {
     let kept = 0;
-    let edited = 0;
+    let edited = this.unloaded.edited;
     for (const { cell } of this.entries.values()) {
       if (cell.status === "kept") kept++;
       if (cell.edited) edited++;
     }
-    return { kept, filtered: this.entries.size - kept, total: this.entries.size, edited };
+    const total = this.entries.size + this.unloaded.filtered;
+    return { kept, filtered: total - kept, total, edited };
   }
 
   hitTest(x: number, y: number, scale: number): Cell | null {

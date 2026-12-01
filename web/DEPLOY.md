@@ -135,6 +135,23 @@ again.
 
 ---
 
+### Applying new filtering rules to older images
+
+When the safeguards change (`CELLCOUNTS_CELL_RULES`; DESIGN.md, "Filtering after Cellpose"), images segmented before
+keep their old results. To redo the ones nobody has reviewed:
+
+```sh
+docker compose exec web python manage.py resegment --project "Project name" --dry-run   # list them
+docker compose exec web python manage.py resegment --project "Project name"             # queue them
+```
+
+Images with any review work (edits, drawn or rescanned cells) and images imported with desktop review files are
+never touched. Each re-segmentation uses the GPU like a new upload, about half a minute per large image, and like a new
+upload it waits until its sample has a region of interest painted (the sample shows an asterisk until then). A region
+can be painted on a finished sample at any time; it hides what's outside it straight away, without re-segmenting.
+
+---
+
 ## 4. Backups and restore
 
 Everything lands in `/mnt/cellcounts/app/backups/` on the NAS:

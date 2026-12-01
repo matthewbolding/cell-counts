@@ -56,11 +56,19 @@ def enqueue(kind: str, user, *, project=None, image=None, sweep=None, export=Non
         export=export, params=params or {}, megapixels=image.megapixels if image else 0.0)
 
 
-def enqueue_segmentation(image, user, params: dict | None = None) -> Job:
+def enqueue_segmentation(image, user, params: dict | None = None) -> Job | None:
+    """Queue the image for the GPU, or, until its sample's region of interest
+    has been painted (projects/regions.py), mark it as waiting for one: saving
+    the region queues it then."""
+    from projects import regions
     from projects.models import ImageStatus
 
-    image.status = ImageStatus.QUEUED
     image.error = ""
+    if regions.current(image.sample) is None:
+        image.status = ImageStatus.NEEDS_REGION
+        image.save(update_fields=["status", "error", "updated_at"])
+        return None
+    image.status = ImageStatus.QUEUED
     image.save(update_fields=["status", "error", "updated_at"])
     return enqueue(JobKind.SEGMENT, user, image=image, params=params)
 

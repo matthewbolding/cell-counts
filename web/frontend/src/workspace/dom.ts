@@ -52,7 +52,12 @@ export function shortcut(key: string, shift = false): string {
 
 /** True when keyboard focus is somewhere typing should go (so global shortcuts
  * must stay out of the way). */
+/** Inputs that don't take typing: shortcuts still work while one has focus (a
+ * radio or slider just clicked in a toolbar or panel). */
+const NON_TEXT_INPUTS = new Set(["checkbox", "radio", "range", "button", "submit", "reset", "color", "file", "image"]);
+
 export function isTypingTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
-  return target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName);
+  if (target.isContentEditable || target.tagName === "TEXTAREA" || target.tagName === "SELECT") return true;
+  return target instanceof HTMLInputElement && !NON_TEXT_INPUTS.has(target.type);
 }

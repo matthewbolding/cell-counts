@@ -2,7 +2,8 @@
 
 import type { Channel } from "./constants";
 
-export type ImageStatus = "preparing" | "queued" | "segmenting" | "done" | "error";
+/** needs_region: prepared, waiting for its sample's region of interest to be painted. */
+export type ImageStatus = "preparing" | "needs_region" | "queued" | "segmenting" | "done" | "error";
 
 export interface TilesInfo {
   rev: string;
@@ -26,6 +27,8 @@ export interface SampleInfo {
   id: string;
   prefix: string;
   channels: Record<Channel, ImageInfo | null>;
+  /** Its region of interest, painted on SNAP; null until someone paints it. */
+  region: { version: number } | null;
 }
 
 export type CellStatus = "kept" | "filtered";
@@ -53,6 +56,12 @@ export interface UiState {
   zoom_multiplier?: number;
   selection_style?: SelectionStyle;
   draw_style?: DrawStyle;
+  show_filtered?: boolean;
+  /** Darken what's outside the region of interest while reviewing (View menu). */
+  show_region?: boolean;
+  region_tool?: "brush" | "lasso";
+  /** Brush radius as a fraction of the image's long side. */
+  region_brush?: number;
 }
 
 export type Role = "owner" | "editor" | "viewer";
@@ -99,14 +108,29 @@ export interface ImageStatusEntry {
 
 export interface StatusResponse {
   images: ImageStatusEntry[];
+  /** {sample id: version} of every sample's region of interest. */
+  regions: Record<string, number>;
   queue: QueueRow[];
   segmenting_paused: boolean;
   gpu_paused: boolean;
 }
 
+export interface CellCounts {
+  kept: number;
+  filtered: number;
+  total: number;
+  edited: number;
+  filtered_edited: number;
+}
+
 export interface CellsResponse {
   image_id: string;
   version: number;
+  /** Which cells `cells` holds: kept (the default), filtered, or all. */
+  show: "kept" | "filtered" | "all";
+  /** Always for every cell of the image, whichever were sent. */
+  counts: CellCounts;
+  max_id: number;
   cells: Cell[];
 }
 

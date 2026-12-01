@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 
@@ -34,6 +35,7 @@ from core import storage
 from processing import images, queue, segmentation, tiles
 from processing.export import build_export_rows, download_filename, export_xlsx
 from processing.models import Export, Job, JobKind, RescanSweep
+from projects import regions
 from projects.models import Cell, Image, ImageStatus
 
 log = logging.getLogger(__name__)
@@ -181,7 +183,8 @@ def segment(job: Job, ctx: WorkerContext) -> dict:
     try:
         params = {**(job.params or {})}
         gray = ctx.load_gray(image, params.get("channel"))
-        result = segmentation.run(ctx.model, gray, params)
+        rules = settings.CELLCOUNTS_CELL_RULES.get(image.channel, {}) if settings.CELLCOUNTS_FILTERING else None
+        result = segmentation.run(ctx.model, gray, params, rules=rules)
     except Exception as exc:
         _set_image_error(image.id, sha, _read_failure_message(exc))
         raise
@@ -191,6 +194,8 @@ def segment(job: Job, ctx: WorkerContext) -> dict:
         ctx.forget_image()
 
     cells = result["cells"]
+    # Outside the sample's painted region of interest: filtered before saving.
+    n_outside, region_version = regions.filter_new_cells(cells, image)
     with transaction.atomic():
         image = _lock_image(image.id, sha)
         image.cells.all().delete()
@@ -206,8 +211,12 @@ def segment(job: Job, ctx: WorkerContext) -> dict:
         image.segmentation_params = result["params"]
         image.processed_at = timezone.now()
         image.save()
+    # Repainted while this image was on the GPU: apply the newer region too.
+    region = regions.current(image.sample)
+    if region is not None and region.version != region_version:
+        regions.apply(region)
     n_kept = sum(1 for c in cells if c["status"] == "kept")
-    return {"n_cells": len(cells), "n_kept": n_kept}
+    return {"n_cells": len(cells), "n_kept": n_kept, "n_outside_region": n_outside}
 
 
 # --------------------------------------------------------------------------- #

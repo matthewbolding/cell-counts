@@ -265,6 +265,22 @@ TURNSTILE_SECRET_KEY = env(
 CELLCOUNTS_DATA_ROOT = Path(env("CELLCOUNTS_DATA_ROOT", str(BASE_DIR / ".data") if DEV else "/data"))
 CELLCOUNTS_DEFAULT_QUOTA_BYTES = env_int("CELLCOUNTS_DEFAULT_QUOTA_GB", 150) * 1024**3
 CELLCOUNTS_UPLOAD_CHUNK_SIZE = 32 * 1024 * 1024
+
+# Safeguards after Cellpose (DESIGN.md, "Filtering after Cellpose"): inside each
+# sample's painted region of interest, detections too dim (mean brightness, in
+# the TIFF's raw units), too small (pixels) or too round (4*pi*area/perimeter^2,
+# 1 = a circle) to be cells are filtered (segmentation.filter_rules). Learned
+# from images a reviewer fully corrected by hand, for detections inside the
+# tissue: CCK has many small, bright, round specks there; CHR and SNAP have few,
+# so their rules are gentle (each lost under 0.5% of real cells). On in
+# production; off in development, where the demo's synthetic cells are tiny
+# (CELLCOUNTS_FILTERING=1 turns it on).
+CELLCOUNTS_FILTERING = env_bool("CELLCOUNTS_FILTERING", not DEV)
+CELLCOUNTS_CELL_RULES = {
+    "CCK": {"min_brightness": 400, "min_area": 800, "max_roundness": 0.90},
+    "CHR": {"min_brightness": 80, "min_area": 400, "max_roundness": 0.92},
+    "SNAP": {"min_brightness": 80, "min_area": 400, "max_roundness": 0.92},
+}
 # nginx serves tiles/exports itself after Django authorizes the request
 # (X-Accel-Redirect). In dev there's no nginx, so Django streams the file.
 CELLCOUNTS_USE_X_ACCEL = not DEV

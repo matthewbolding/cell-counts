@@ -9,9 +9,10 @@
 // view-only, a rescan review takes over clicks until merged or discarded, and
 // every edit is one undoable step that saves itself a moment later.
 
-import { errorMessage, get, post, put } from "./api";
+import { ApiError, errorMessage, get, post, put, request } from "./api";
 import { CellStore, entriesFor, type CellEntry } from "./cellStore";
 import {
+  BRUSH_DEFAULT,
   CHANNELS,
   COEXPRESS_HIGHLIGHT_COLOR,
   DEFAULT_CHANNEL_COLORS,
@@ -36,6 +37,7 @@ import { drawCells } from "./overlay";
 import { QueuePanel, SamplesPanel, type QueueItem, type Readiness } from "./panels";
 import { moveSelection, type Move } from "./queueOrder";
 import { QueueView } from "../queue/view";
+import { brushToSlider, RegionMask, sliderToBrush, stepBrush, type RegionTool } from "./regionMask";
 import { askRescanParams, RescanReview, SweepRunner } from "./rescan";
 import { LogPane, StatusBar } from "./statusbar";
 import type { TiledImage } from "./tiles";
@@ -74,7 +76,9 @@ export interface PageConfig {
   messages: string;
 }
 
-const CURSORS: Record<Mode, string> = { review: "pointer", draw: "crosshair", delete: "not-allowed", rescan: "crosshair" };
+const CURSORS: Record<Mode, string> = {
+  review: "pointer", draw: "crosshair", delete: "not-allowed", rescan: "crosshair", region: "crosshair",
+};
 
 /** What the main area shows (View menu): the review screen, the GPU queue, or the log. */
 type View = "review" | "queue" | "log";
@@ -112,6 +116,7 @@ export class Workspace implements InteractionHost {
   mode: Mode = "review";
   selectionStyle: SelectionStyle;
   drawStyle: DrawStyle;
+  regionTool: RegionTool;
 
   private prefix: string | null = null;
   private channel: Channel | null = null;
@@ -121,6 +126,15 @@ export class Workspace implements InteractionHost {
   private storeCache = new Map<string, CellStore>();
   private leaseState: LeaseState | null = null;
   private loadSeq = 0;
+
+  /** The current sample's region of interest: as saved, plus any unsaved painting. */
+  private region: RegionMask | null = null;
+  private regionSampleId: string | null = null;
+  private regionSeq = 0;
+  private regionSaving = false;
+  private enteringRegion = false;
+  private regionErase = false;
+  private altHeld = false;
 
   private rescanReview: RescanReview | null = null;
   private rescanRunner: SweepRunner | null = null;
@@ -141,6 +155,7 @@ export class Workspace implements InteractionHost {
     this.ui = { ...boot.ui_state, channel_colors: { ...DEFAULT_CHANNEL_COLORS, ...(boot.ui_state.channel_colors ?? {}) } };
     this.selectionStyle = this.ui.selection_style ?? "lasso";
     this.drawStyle = this.ui.draw_style ?? "freehand";
+    this.regionTool = this.ui.region_tool ?? "brush";
 
     this.layout = buildLayout();
     this.interactions = new Interactions(this);
@@ -205,7 +220,7 @@ export class Workspace implements InteractionHost {
     this.wireKeyboard();
     this.wireUploadsInput();
     this.wirePageLifecycle();
-    this.samplesPanel.onSelect = (prefix, channel) => this.onSampleClick(prefix, channel);
+    this.samplesPanel.onSelect = (prefix, channel) => void this.onSampleClick(prefix, channel);
     this.queuePanel.onMove = (keys, how) => void this.moveQueueSelection(keys, how);
 
     this.log.append(`Project: ${boot.name}${boot.role === "owner" ? "" : ` (${boot.owner}'s, ${boot.role} access)`}`);
@@ -240,6 +255,7 @@ export class Workspace implements InteractionHost {
     if (this.uploads.isPending(prefix, ch)) return "processing";
     const image = this.sample(prefix)?.channels[ch];
     if (!image) return "not_ready";
+    if (image.status === "needs_region") return "waiting";
     if (image.status === "done") return "ready";
     if (image.status === "error") return "not_ready";
     return "processing";
@@ -275,8 +291,12 @@ export class Workspace implements InteractionHost {
           { label: "Show Review", action: () => this.setView("review"), enabled: () => this.view !== "review" },
           { label: "Show GPU Queue", action: () => this.setView("queue"), enabled: () => this.view !== "queue" },
           { label: "Show Log", action: () => this.setView("log"), enabled: () => this.view !== "log" },
-          { label: "Fit to Window", action: () => this.fit(), enabled: () => this.view === "review",
+          { label: () => (this.showFiltered ? "Hide Filtered Outlines" : "Show Filtered Outlines"),
+            action: () => void this.toggleFiltered(), enabled: () => this.view === "review" && !this.viewingComposite,
             separatorBefore: true },
+          { label: () => (this.showRegion ? "Hide Region of Interest" : "Show Region of Interest"),
+            action: () => this.toggleRegion(), enabled: () => this.view === "review" },
+          { label: "Fit to Window", action: () => this.fit(), enabled: () => this.view === "review" },
         ],
       },
       {
@@ -287,6 +307,11 @@ export class Workspace implements InteractionHost {
             enabled: () => this.uploads.active || this.uploads.paused },
           { label: () => (this.segmentingPaused ? "Start Segmenting" : "Stop Segmenting"),
             action: () => void this.toggleSegmenting(), enabled: () => this.canEdit },
+          { label: () => {
+            const n = this.samples.filter((s) => this.needsRegion(s)).length;
+            return `Paint Next Region${n ? ` (${n} waiting)` : ""}`;
+          }, action: () => void this.paintNextRegion(),
+          enabled: () => this.canEdit && this.samples.some((s) => this.needsRegion(s)), separatorBefore: true },
           { label: () => `Retry Failed Images${errorImages().length ? ` (${errorImages().length})` : ""}`,
             action: () => void this.retry(errorImages().map((i) => i.id)),
             enabled: () => this.canEdit && errorImages().length > 0, separatorBefore: true },
@@ -344,6 +369,21 @@ export class Workspace implements InteractionHost {
     l.zoomFit.addEventListener("click", () => this.fit());
     for (const [ch, tab] of l.tabs) tab.addEventListener("click", () => this.prefix && this.selectImage(this.prefix, ch));
     l.compositeTab.addEventListener("click", () => this.prefix && void this.selectComposite(this.prefix));
+    for (const [tool, input] of l.regionTool) {
+      input.addEventListener("change", () => input.checked && this.setRegionTool(tool));
+    }
+    for (const [action, input] of l.regionAction) {
+      input.addEventListener("change", () => input.checked && this.setRegionErase(action === "erase"));
+    }
+    l.brushSize.addEventListener("input", () => {
+      this.saveUi({ region_brush: sliderToBrush(Number(l.brushSize.value)) });
+      this.syncRegionControls();
+      this.viewer.requestRender();
+    });
+    l.regionFill.addEventListener("click", () => this.regionEdit((r) => r.fillAll()));
+    l.regionClear.addEventListener("click", () => this.regionEdit((r) => r.clear()));
+    l.regionSave.addEventListener("click", () => void this.saveRegion(false));
+    l.regionSaveNext.addEventListener("click", () => void this.saveRegion(true));
     l.rescanPrev.addEventListener("click", () => this.stepRescan(-1));
     l.rescanNext.addEventListener("click", () => this.stepRescan(1));
     l.rescanMerge.addEventListener("click", () => void this.mergeRescan());
@@ -351,7 +391,18 @@ export class Workspace implements InteractionHost {
   }
 
   private wireKeyboard(): void {
+    // ⌥ flips the brush between painting and erasing; the outline shows which.
+    const alt = (e: KeyboardEvent) => {
+      if (e.altKey === this.altHeld) return;
+      this.altHeld = e.altKey;
+      if (this.mode === "region") this.viewer.requestRender();
+    };
+    document.addEventListener("keyup", alt);
+    window.addEventListener("blur", () => {
+      this.altHeld = false;
+    });
     document.addEventListener("keydown", (e) => {
+      alt(e);
       if (isDialogOpen() || isTypingTarget(e.target)) return;
       const mod = e.ctrlKey || e.metaKey;
       const key = e.key.toLowerCase();
@@ -364,6 +415,7 @@ export class Workspace implements InteractionHost {
         if (e.key === "Escape") this.setView("review");
         return;
       }
+      if (this.mode === "region" && this.regionKey(e, mod, key)) return;
       if (mod && key === "z") {
         e.preventDefault();
         if (e.shiftKey) this.redoEdit();
@@ -413,7 +465,7 @@ export class Workspace implements InteractionHost {
 
   private wirePageLifecycle(): void {
     window.addEventListener("beforeunload", (e) => {
-      if (this.uploads.active || this.saver.anyDirty) e.preventDefault();
+      if (this.uploads.active || this.saver.anyDirty || this.region?.dirty) e.preventDefault();
     });
     window.addEventListener("pagehide", () => {
       this.saver.flushAllOnUnload();
@@ -433,7 +485,7 @@ export class Workspace implements InteractionHost {
     const readOnly = this.context() !== "edit";
     for (const [mode, input] of l.modes) {
       input.checked = mode === this.mode;
-      input.disabled = readOnly;
+      input.disabled = mode === "region" ? !this.regionAvailable() : readOnly;
     }
     for (const [style, input] of l.selection) input.checked = style === this.selectionStyle;
     for (const [style, input] of l.draw) input.checked = style === this.drawStyle;
@@ -449,14 +501,21 @@ export class Workspace implements InteractionHost {
     }
     l.compositeTab.disabled = !this.compositeAvailable(this.prefix);
     l.compositeTab.setAttribute("aria-pressed", String(this.viewingComposite));
-    this.viewer.setCursor(readOnly ? "default" : CURSORS[this.mode]);
+    const editable = this.mode === "region" ? this.regionEditable() : !readOnly;
+    this.viewer.setCursor(editable ? CURSORS[this.mode] : "default");
     this.menus.refresh();
   }
 
   private setMode(mode: Mode): void {
+    if (mode === "region") {
+      void this.enterRegionMode();
+      return;
+    }
     this.mode = mode;
     this.interactions.reset();
     this.syncToolbar();
+    this.updateScene();
+    this.updateInfoPanel();
   }
 
   // ------------------------------------------------------------------ //
@@ -568,6 +627,11 @@ export class Workspace implements InteractionHost {
       Object.assign(image, { status: entry.status, error: entry.error, cells_version: entry.cells_version,
         width: entry.width, height: entry.height, tiles: entry.tiles });
     }
+    for (const s of this.samples) {
+      const version = status.regions?.[s.id] ?? 0;
+      s.region = version ? { version } : null;
+    }
+    this.syncRegion();
     this.refreshQueueAndDots();
     this.syncToolbar();
     await this.reconcileCurrent(beforeStatus, compositeChanged);
@@ -586,6 +650,12 @@ export class Workspace implements InteractionHost {
     }
     const image = this.currentImage();
     if (!image || !this.prefix || !this.channel) return;
+    // Its SNAP is ready to paint on: start on its region of interest.
+    if (image.status === "needs_region" && beforeStatus !== "needs_region" && image.channel === "SNAP"
+        && this.mode !== "region" && this.canEdit) {
+      await this.enterRegionMode();
+      return;
+    }
     const store = this.store;
     if (image.status === "done" && (!store || store.imageId !== image.id)) {
       if (beforeStatus !== "done") this.log.append(`${image.filename} finished processing.`);
@@ -602,6 +672,7 @@ export class Workspace implements InteractionHost {
     try {
       const { samples } = await get<{ samples: SampleInfo[] }>(`/api/projects/${this.boot.id}/samples`);
       this.samples = samples;
+      this.syncRegion();
       this.renderSamples();
       this.syncToolbar();
       if (!this.prefix) this.selectInitialImage();
@@ -642,9 +713,12 @@ export class Workspace implements InteractionHost {
     }
   }
 
-  private onSampleClick(prefix: string, channel: Channel | null): void {
+  private async onSampleClick(prefix: string, channel: Channel | null): Promise<void> {
     const sample = this.sample(prefix);
     if (!sample) return;
+    if (prefix !== this.prefix && !(await this.confirmLeaveRegion())) return;
+    // A sample waiting for its region opens on SNAP, where it's painted.
+    if (!channel && this.needsRegion(sample) && sample.channels.SNAP) channel = "SNAP";
     if (!channel || !sample.channels[channel]) {
       channel = [this.channel, ...CHANNELS].find((c): c is Channel => !!c && !!sample.channels[c]) ?? null;
     }
@@ -679,6 +753,7 @@ export class Workspace implements InteractionHost {
     if (!sameSample) this.storeCache = new Map([...this.storeCache].filter(([id]) => this.saver.isDirty(id)));
     this.prefix = prefix;
     this.channel = channel;
+    if (!sameSample) this.loadRegion(sample);
     this.viewingComposite = false;
     this.composite = null;
     if (!sameImage) {
@@ -694,6 +769,7 @@ export class Workspace implements InteractionHost {
     this.updateInfoPanel();
     this.statusbar.setMessage("");
     if (image.status === "done") void this.loadCells(image, sameImage);
+    else if (image.status === "needs_region" && channel === "SNAP" && !sameImage && this.canEdit) void this.enterRegionMode();
   }
 
   /** Keep pan/zoom within a sample (its channels are
@@ -718,13 +794,16 @@ export class Workspace implements InteractionHost {
       store = cached;
     } else {
       try {
-        const data = await get<CellsResponse>(`/api/images/${image.id}/cells`);
-        store = new CellStore(image.id, data.version, data.cells);
+        const show = this.showFiltered ? "?show=all" : "";
+        const data = await get<CellsResponse>(`/api/images/${image.id}/cells${show}`);
+        store = new CellStore(image.id, data.version, data.cells, data);
       } catch (err) {
         if (seq === this.loadSeq) this.statusbar.setMessage(`Couldn't load ${image.filename}: ${errorMessage(err)}`);
         return;
       }
     }
+    store.showFiltered = this.showFiltered;
+    if (this.showFiltered && store.filteredUnloaded) await this.loadFiltered(store);
     if (seq !== this.loadSeq || this.currentImage()?.id !== image.id || this.viewingComposite) return;
     this.storeCache.set(image.id, store);
     this.store = store;
@@ -741,6 +820,29 @@ export class Workspace implements InteractionHost {
     if (this.leaseState && !this.leaseState.heldByMe && this.leaseState.holder) {
       this.statusbar.setMessage(`${this.leaseState.holder} is editing this image — view only.`);
     }
+  }
+
+  private get showFiltered(): boolean {
+    return this.ui.show_filtered ?? false;
+  }
+
+  /** The filtered cells the server held back, fetched the first time they're shown. */
+  private async loadFiltered(store: CellStore): Promise<void> {
+    try {
+      const data = await get<CellsResponse>(`/api/images/${store.imageId}/cells?show=filtered`);
+      if (data.version === store.version) store.addFiltered(data.cells);
+    } catch (err) {
+      this.statusbar.setMessage(`Couldn't load the filtered outlines: ${errorMessage(err)}`);
+    }
+  }
+
+  /** View › Show/Hide Filtered Outlines: remembered per person, for every image. */
+  private async toggleFiltered(): Promise<void> {
+    this.saveUi({ show_filtered: !this.showFiltered });
+    for (const store of this.storeCache.values()) store.showFiltered = this.showFiltered;
+    if (this.showFiltered && this.store?.filteredUnloaded) await this.loadFiltered(this.store);
+    this.updateScene();
+    this.updateInfoPanel();
   }
 
   private async reloadCells(image: ImageInfo, message: string): Promise<void> {
@@ -786,6 +888,7 @@ export class Workspace implements InteractionHost {
     const sameSample = prefix === this.prefix;
     if (!this.viewingComposite) this.leaveCurrent();
     this.prefix = prefix;
+    if (!sameSample) this.loadRegion(sample);
     this.viewingComposite = true;
     this.store = null;
     this.mode = "review";
@@ -866,11 +969,15 @@ export class Workspace implements InteractionHost {
         drawCells(ctx, pending, view.scale, { mode: "outline", color: RESCAN_PROPOSED_COLOR, allKept: true });
         drawCells(ctx, accepted, view.scale, { mode: "mask", color: RESCAN_ACCEPTED_COLOR, allKept: true });
       } else if (this.viewingComposite && this.composite) {
+        this.drawRegion(ctx, view.scale);
         drawCells(ctx, this.composite.cck.query(rect), view.scale, { mode: "mask", color: this.colorOf("CCK") });
         drawCells(ctx, this.composite.chr.query(rect), view.scale, { mode: "mask", color: this.colorOf("CHR") });
         drawCells(ctx, this.composite.highlight, view.scale, { mode: "outline", color: COEXPRESS_HIGHLIGHT_COLOR });
       } else if (this.store && this.channel) {
+        this.drawRegion(ctx, view.scale);
         drawCells(ctx, this.store.query(rect), view.scale, { mode, color: this.colorOf(this.channel) });
+      } else {
+        this.drawRegion(ctx, view.scale); // SNAP waiting for its region: nothing to review yet, but it's painted on
       }
     };
     this.viewer.setScene(scene);
@@ -879,10 +986,16 @@ export class Workspace implements InteractionHost {
   private updateInfoPanel(): void {
     const l = this.layout;
     const image = this.currentImage();
+    const painting = this.mode === "region" && !this.viewingComposite && !this.rescanReview;
     l.rescanControls.hidden = !this.rescanReview;
-    l.instructions.hidden = !!this.rescanReview;
+    l.regionControls.hidden = !painting;
+    l.instructions.hidden = !!this.rescanReview || painting;
     l.noticeAction.hidden = true;
     l.notice.textContent = "";
+    if (painting) {
+      this.fillRegionPanel();
+      return;
+    }
 
     if (this.rescanReview) {
       const r = this.rescanReview;
@@ -908,11 +1021,22 @@ export class Workspace implements InteractionHost {
     }
     if (this.store) {
       const n = this.store.counts();
-      l.counts.textContent = `${n.kept} kept\n${n.filtered} filtered\n${n.total} total\n${n.edited} edited`;
+      const hidden = this.showFiltered || !n.filtered ? "" : " (hidden)";
+      l.counts.textContent = `${n.kept} kept\n${n.filtered} filtered${hidden}\n${n.total} total\n${n.edited} edited`;
     } else {
       l.counts.textContent = statusLine(image);
     }
-    if (image.status === "error") {
+    if (image.status === "needs_region") {
+      const snap = this.sample(this.prefix)?.channels.SNAP;
+      l.notice.textContent = snap
+        ? "Waiting for this sample's region of interest: paint it on the SNAP image to start processing."
+        : "Add this sample's SNAP image: its region of interest is painted on it before processing.";
+      if (this.regionAvailable()) {
+        l.noticeAction.textContent = "Paint Region";
+        l.noticeAction.hidden = false;
+        l.noticeAction.onclick = () => void this.enterRegionMode();
+      }
+    } else if (image.status === "error") {
       l.notice.textContent = image.error ?? "Processing failed.";
       if (this.canEdit) {
         l.noticeAction.textContent = "Retry";
@@ -980,6 +1104,10 @@ export class Workspace implements InteractionHost {
   }
 
   private undoEdit(): void {
+    if (this.mode === "region") {
+      if (this.regionEditable() && this.region?.undo()) this.afterRegionEdit();
+      return;
+    }
     if (!this.store || this.context() !== "edit") return;
     const ops = this.undo.undo(this.store);
     if (ops) {
@@ -989,6 +1117,10 @@ export class Workspace implements InteractionHost {
   }
 
   private redoEdit(): void {
+    if (this.mode === "region") {
+      if (this.regionEditable() && this.region?.redo()) this.afterRegionEdit();
+      return;
+    }
     if (!this.store || this.context() !== "edit") return;
     const ops = this.undo.redo(this.store);
     if (ops) {
@@ -1156,6 +1288,343 @@ export class Workspace implements InteractionHost {
   }
 
   // ------------------------------------------------------------------ //
+  // Region of interest: painted on SNAP before a sample is processed
+  // (projects/regions.py). Region mode paints it; elsewhere it's shown as
+  // the outside darkened.
+  // ------------------------------------------------------------------ //
+  private get showRegion(): boolean {
+    return this.ui.show_region ?? true;
+  }
+
+  private toggleRegion(): void {
+    this.saveUi({ show_region: !this.showRegion });
+    this.viewer.requestRender();
+  }
+
+  private needsRegion(sample: SampleInfo): boolean {
+    return CHANNELS.some((ch) => sample.channels[ch]?.status === "needs_region");
+  }
+
+  /** Region mode can be chosen: an editor, and this sample's SNAP is ready to paint on. */
+  private regionAvailable(): boolean {
+    const snap = this.sample(this.prefix)?.channels.SNAP;
+    return this.canEdit && !this.rescanReview && !!snap?.tiles && !!snap.width && !!snap.height;
+  }
+
+  regionEditable(): boolean {
+    if (this.mode !== "region" || this.viewingComposite || this.channel !== "SNAP" || this.regionSaving) return false;
+    if (!this.regionAvailable() || !this.region?.ready) return false;
+    const lease = this.leaseState;
+    return !(lease && lease.imageId === this.currentImage()?.id && !lease.heldByMe);
+  }
+
+  regionErasing(alt: boolean): boolean {
+    return this.regionErase !== (alt || this.altHeld);
+  }
+
+  brushRadius(): number {
+    const snap = this.sample(this.prefix)?.channels.SNAP;
+    return (this.ui.region_brush ?? BRUSH_DEFAULT) * Math.max(snap?.width ?? 0, snap?.height ?? 0);
+  }
+
+  regionBrushStart(x: number, y: number, erase: boolean): void {
+    this.region?.beginBrush(x, y, this.brushRadius(), erase);
+    this.afterRegionEdit();
+  }
+
+  regionBrushMove(x: number, y: number): void {
+    this.region?.extendBrush(x, y);
+    this.viewer.requestRender();
+  }
+
+  regionBrushEnd(): void {
+    this.region?.endBrush();
+    this.afterRegionEdit();
+  }
+
+  regionLasso(points: Point[], erase: boolean): void {
+    this.region?.lasso(points, erase);
+    this.afterRegionEdit();
+  }
+
+  private regionEdit(edit: (region: RegionMask) => void): void {
+    if (!this.region || !this.regionEditable()) return;
+    edit(this.region);
+    this.afterRegionEdit();
+  }
+
+  private afterRegionEdit(): void {
+    this.updateInfoPanel();
+    this.viewer.requestRender();
+  }
+
+  private setRegionTool(tool: RegionTool): void {
+    this.regionTool = tool;
+    this.interactions.reset();
+    this.saveUi({ region_tool: tool });
+    this.syncRegionControls();
+    this.viewer.requestRender();
+  }
+
+  private setRegionErase(erase: boolean): void {
+    this.regionErase = erase;
+    this.syncRegionControls();
+    this.viewer.requestRender();
+  }
+
+  private syncRegionControls(): void {
+    const l = this.layout;
+    const brush = this.ui.region_brush ?? BRUSH_DEFAULT;
+    for (const [tool, input] of l.regionTool) input.checked = tool === this.regionTool;
+    for (const [action, input] of l.regionAction) input.checked = (action === "erase") === this.regionErase;
+    l.brushSize.value = String(brushToSlider(brush));
+    l.brushLabel.textContent = `${Math.round(this.brushRadius())} px`;
+  }
+
+  /** Region-mode keys: [ ] brush size, X paint/erase, B brush, L lasso, ⌘S save. */
+  private regionKey(e: KeyboardEvent, mod: boolean, key: string): boolean {
+    if (mod && key === "s") {
+      e.preventDefault();
+      void this.saveRegion(false);
+      return true;
+    }
+    if (mod || e.altKey) return false;
+    if (e.key === "[" || e.key === "]") {
+      this.saveUi({ region_brush: stepBrush(this.ui.region_brush ?? BRUSH_DEFAULT, e.key === "]") });
+      this.syncRegionControls();
+      this.viewer.requestRender();
+    } else if (key === "x") {
+      this.setRegionErase(!this.regionErase);
+    } else if (key === "b" || key === "l") {
+      this.setRegionTool(key === "b" ? "brush" : "lasso");
+    } else {
+      return false;
+    }
+    e.preventDefault();
+    return true;
+  }
+
+  /** The selected sample's region: empty to paint on, or fetched as saved. */
+  private loadRegion(sample: SampleInfo): void {
+    const seq = ++this.regionSeq;
+    const snap = sample.channels.SNAP;
+    const version = sample.region?.version ?? 0;
+    this.regionSampleId = sample.id;
+    this.region = snap?.width && snap.height ? new RegionMask(snap.width, snap.height, version) : null;
+    if (!this.region || !version) return;
+    const img = new Image();
+    img.src = `/api/samples/${sample.id}/region?v=${version}`;
+    img.decode().then(() => {
+      if (seq !== this.regionSeq || !this.region || this.region.dirty) return;
+      this.region.load(img);
+      this.viewer.requestRender();
+      this.updateInfoPanel();
+      this.syncToolbar();
+    }).catch(() => {
+      if (seq === this.regionSeq) this.statusbar.setMessage(`Couldn't load ${sample.prefix}'s region of interest.`);
+    });
+    void this.loadRegionOutline(sample, version);
+  }
+
+  /** The saved region's edge, traced by the server, for reviewing at any zoom. */
+  private async loadRegionOutline(sample: SampleInfo, version: number): Promise<void> {
+    const region = this.region;
+    try {
+      const { polygons } = await get<{ version: number; polygons: Point[][] }>(
+        `/api/samples/${sample.id}/region?outline=1&v=${version}`);
+      if (this.region !== region || !region || region.version !== version) return;
+      region.outline = polygons;
+      this.viewer.requestRender();
+    } catch {
+      // Without its edge the outside is still darkened.
+    }
+  }
+
+  /** After a status poll or a sample-list refresh: keep the current sample's
+   * region in step with the server (its SNAP got ready, someone else saved). */
+  private syncRegion(): void {
+    const sample = this.sample(this.prefix);
+    if (!sample) return;
+    const version = sample.region?.version ?? 0;
+    const r = this.region;
+    const snap = sample.channels.SNAP;
+    const stale = sample.id !== this.regionSampleId || (!r && !!snap?.width && !!snap.height)
+      || (r && !r.dirty && r.version !== version);
+    if (stale) {
+      this.loadRegion(sample);
+      this.updateScene();
+      this.updateInfoPanel();
+    }
+  }
+
+  /** Under the outlines: the painted region while painting it, the outside
+   * darkened while reviewing (View › Show Region of Interest). */
+  private drawRegion(ctx: CanvasRenderingContext2D, viewScale: number): void {
+    const r = this.region;
+    const image = this.currentImage();
+    if (!r?.ready || !image?.width || !image.height || this.regionSampleId !== this.sample(this.prefix)?.id) return;
+    if (this.mode === "region" && !this.viewingComposite && this.channel === "SNAP") {
+      r.drawPainting(ctx, image.width, image.height);
+    } else if (this.showRegion && (r.version > 0 || r.dirty)) {
+      r.drawOutside(ctx, image.width, image.height, viewScale);
+    }
+  }
+
+  private async enterRegionMode(): Promise<void> {
+    if (this.enteringRegion) return; // selectImage below can ask again
+    this.enteringRegion = true;
+    try {
+      await this.enterRegionModeNow();
+    } finally {
+      this.enteringRegion = false;
+    }
+  }
+
+  private async enterRegionModeNow(): Promise<void> {
+    const sample = this.sample(this.prefix);
+    const snap = sample?.channels.SNAP;
+    if (!sample || !snap || !this.regionAvailable()) {
+      this.syncToolbar();
+      return;
+    }
+    if (this.viewingComposite || this.channel !== "SNAP") this.selectImage(sample.prefix, "SNAP");
+    this.mode = "region";
+    this.interactions.reset();
+    if (!this.region || this.regionSampleId !== sample.id) this.loadRegion(sample);
+    this.syncToolbar();
+    this.updateScene();
+    this.updateInfoPanel();
+    if (this.leaseState?.imageId !== snap.id) {
+      const seq = this.loadSeq;
+      const state = await this.lease.acquire(snap.id);
+      if (seq !== this.loadSeq || this.currentImage()?.id !== snap.id) return;
+      this.leaseState = state;
+      if (!state.heldByMe && state.holder) this.statusbar.setMessage(`${state.holder} is editing ${snap.filename} — view only.`);
+      this.syncToolbar();
+      this.updateInfoPanel();
+    }
+  }
+
+  private fillRegionPanel(): void {
+    const l = this.layout;
+    const r = this.region;
+    const editable = this.regionEditable();
+    const next = this.nextNeedingRegion();
+    l.title.textContent = `${this.prefix} — Region of Interest`;
+    l.counts.textContent = "";
+    const lease = this.leaseState;
+    if (!this.canEdit) l.notice.textContent = "View only — you have viewer access to this project.";
+    else if (lease && !lease.heldByMe && lease.holder) l.notice.textContent = `View only — ${lease.holder} is editing this image.`;
+    let status = "The SNAP image is still being prepared.";
+    if (r && !r.ready) status = "Loading the saved region…";
+    else if (this.regionSaving) status = "Saving…";
+    else if (r?.dirty) status = "Unsaved changes.";
+    else if (r?.version) status = "Saved. Changing it updates the outlines on all three channels.";
+    else if (r) status = "Nothing painted yet. Processing starts once the region is saved.";
+    l.regionStatus.textContent = status;
+    l.regionStatus.classList.toggle("unsaved", !!r?.dirty && !this.regionSaving);
+    l.regionSave.disabled = !editable || !r?.dirty;
+    l.regionSaveNext.hidden = !next;
+    l.regionSaveNext.disabled = !editable && !!r?.dirty;
+    l.regionSaveNext.textContent = r?.dirty ? "Save & Next ›" : "Next ›";
+    l.regionSaveNext.title = next ? `Then ${next.prefix}, which needs its region too` : "";
+    l.regionFill.disabled = l.regionClear.disabled = !editable;
+    this.syncRegionControls();
+  }
+
+  /** The next sample (in list order, after this one) waiting for its region. */
+  private nextNeedingRegion(): SampleInfo | undefined {
+    const i = this.samples.findIndex((s) => s.prefix === this.prefix);
+    const after = [...this.samples.slice(i + 1), ...this.samples.slice(0, Math.max(0, i))];
+    return after.find((s) => this.needsRegion(s) && !!s.channels.SNAP?.tiles);
+  }
+
+  private goToNextRegion(): void {
+    const next = this.nextNeedingRegion();
+    if (!next) {
+      this.statusbar.setMessage("Every sample ready to paint has its region of interest.");
+      return;
+    }
+    this.selectImage(next.prefix, "SNAP");
+    void this.enterRegionMode();
+  }
+
+  /** Process › Paint Next Region: this sample if it's waiting, else the next one. */
+  private async paintNextRegion(): Promise<void> {
+    const here = this.sample(this.prefix);
+    if (here && this.needsRegion(here) && this.regionAvailable()) {
+      await this.enterRegionMode();
+      return;
+    }
+    if (await this.confirmLeaveRegion()) this.goToNextRegion();
+  }
+
+  private async saveRegion(next: boolean): Promise<boolean> {
+    const sample = this.sample(this.prefix);
+    const r = this.region;
+    if (!sample || !r || this.regionSaving || this.regionSampleId !== sample.id) return false;
+    if (!r.dirty) {
+      if (next) this.goToNextRegion();
+      return true;
+    }
+    if (!this.regionEditable()) return false;
+    if (r.isEmpty()) {
+      void info("Region of Interest", "Paint the tissue to count in first.");
+      return false;
+    }
+    this.regionSaving = true;
+    this.updateInfoPanel();
+    try {
+      const blob = await r.toPNG();
+      const res = await request<{ version: number; queued: string[]; updated: Record<string, number> }>(
+        "PUT", `/api/samples/${sample.id}/region?base_version=${r.version}`, undefined,
+        { raw: blob, headers: { "Content-Type": "image/png" } });
+      r.markSaved(res.version);
+      r.outline = null;
+      sample.region = { version: res.version };
+      void this.loadRegionOutline(sample, res.version);
+      this.log.append(`Saved ${sample.prefix}'s region of interest.`);
+      this.statusbar.setMessage(res.queued.length
+        ? `${sample.prefix}: region saved — ${plural(res.queued.length, "image")} queued for processing.`
+        : `${sample.prefix}: region saved — outlines outside it are hidden.`);
+      this.schedulePoll(0);
+      if (next) this.goToNextRegion();
+      return true;
+    } catch (err) {
+      if (err instanceof ApiError && err.code === "version_conflict") {
+        // Keep what was painted; saving again replaces their version.
+        r.version = Number(err.body.version ?? r.version);
+        void info("Region of Interest", ["Someone else saved a region for this sample while you were painting.",
+          "Your painting is still here: save again to replace theirs, or Clear and switch samples to see theirs."]);
+      } else {
+        this.statusbar.setMessage(`Couldn't save the region: ${errorMessage(err)}`);
+      }
+      return false;
+    } finally {
+      this.regionSaving = false;
+      this.updateInfoPanel();
+      this.syncToolbar();
+    }
+  }
+
+  /** Leaving a sample with unsaved painting: save it, drop it, or stay. */
+  private async confirmLeaveRegion(): Promise<boolean> {
+    if (!this.region?.dirty) return true;
+    const choice = await showDialog<"save" | "discard" | null>({
+      title: "Region of Interest",
+      body: `${this.prefix}'s region of interest has unsaved changes.`,
+      buttons: [
+        { label: "Keep Painting", value: null },
+        { label: "Discard", value: "discard" },
+        { label: "Save", value: "save", default: true },
+      ],
+      cancelValue: null,
+    });
+    if (choice === "save") return this.saveRegion(false);
+    return choice === "discard";
+  }
+
+  // ------------------------------------------------------------------ //
   // File and Process menu actions
   // ------------------------------------------------------------------ //
   private addImages(): void {
@@ -1233,6 +1702,8 @@ function statusLine(image: ImageInfo): string {
   switch (image.status) {
     case "preparing":
       return `${image.filename} — preparing on the server...`;
+    case "needs_region":
+      return `${image.filename} — waiting for its region of interest.`;
     case "queued":
       return `${image.filename} — waiting for the GPU.`;
     case "segmenting":

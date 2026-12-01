@@ -15,6 +15,7 @@ from django.urls import reverse
 from core import storage
 from processing.models import Job, JobKind
 from projects.models import Cell, Image, ImageLock, ImageStatus, Membership, Project, Role, Sample
+from uploads.tests.helpers import paint_whole
 
 pytestmark = pytest.mark.django_db
 
@@ -175,7 +176,7 @@ def test_ops_apply_in_order_and_bump_version(login, user, image):
         {"op": "remove", "ids": [2]},
     ])
     assert response.status_code == 200 and response.json() == {"version": 2, "touched": 3}
-    payload = client.get(reverse("projects:api_image_cells", args=[image.id])).json()
+    payload = client.get(reverse("projects:api_image_cells", args=[image.id]) + "?show=all").json()
     cells = {c["id"]: c for c in payload["cells"]}
     assert set(cells) == {1, 3, 10}
     assert cells[1]["status"] == "filtered" and cells[10]["source"] == "human"
@@ -261,6 +262,7 @@ def test_cannot_edit_unfinished_image(login, user, project, sample):
 def test_retry_requeues_failed_images(login, user, project, sample):
     tiled = make_image(project, sample, "SNAP", status=ImageStatus.ERROR, error="boom",
                        tiles_rev="abc123abc123", tile_levels=2)
+    paint_whole(sample)
     untiled = make_image(project, sample, "CHR", status=ImageStatus.ERROR, error="boom", width=None)
     client = login(user)
     response = client.post(reverse("projects:api_retry_images"),

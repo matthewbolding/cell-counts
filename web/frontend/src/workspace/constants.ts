@@ -63,3 +63,15 @@ export const STATUS_POLL_HIDDEN_MS = 10000;
 export const SAVE_IDLE_MS = 1000; // edits are sent this long after the last one
 export const UI_STATE_SAVE_MS = 800;
 export const LOCK_RENEW_MS = 20000;
+
+// Region of interest (regionMask.ts). The mask's long side is at most this many
+// pixels, as on the server (projects/regions.py MAX_MASK_SIDE).
+export const MAX_MASK_SIDE = 2048;
+export const REGION_TINT = "rgba(0, 190, 255, 0.32)"; // painted, while painting
+export const REGION_DIM = "rgba(0, 0, 0, 0.55)"; // outside the region
+export const REGION_EDGE = "rgba(0, 210, 255, 0.95)"; // its outline while reviewing, 2 screen px
+export const REGION_PAINT_DIM_ALPHA = 0.6; // the outside a little lighter while painting
+export const BRUSH_DEFAULT = 0.03; // radius, as a fraction of the image's long side
+export const BRUSH_MIN = 0.002;
+export const BRUSH_MAX = 0.25;
+export const BRUSH_STEP = 1.25; // one [ or ] press

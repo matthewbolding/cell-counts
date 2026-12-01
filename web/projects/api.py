@@ -18,7 +18,8 @@ from datetime import timedelta
 from django.conf import settings
 from django.core.cache import cache
 from django.db import transaction
-from django.http import FileResponse, Http404, HttpResponse
+from django.db.models import Count, Max, Q
+from django.http import FileResponse, Http404, HttpResponse, JsonResponse
 from django.utils import timezone
 from django.views.decorators.http import require_GET
 
@@ -27,6 +28,7 @@ from core.api import ApiError, api_view, parse_json
 from processing import queue
 from processing.coexpression import compute_coexpression
 from processing.models import JobKind, QueueState, UserQueueState
+from projects import regions
 from projects.access import get_image_for, get_project_for, get_sample_for, require_role
 from projects.models import (
     CHANNELS,
@@ -36,6 +38,7 @@ from projects.models import (
     ImageLock,
     ImageStatus,
     ProjectUserState,
+    Region,
     Role,
 )
 
@@ -67,9 +70,12 @@ def image_json(image: Image) -> dict:
 
 def _samples_json(project) -> list[dict]:
     images = list(project.images.select_related("sample").order_by("filename"))
+    region_versions = regions.current_versions(project)
     samples: dict = {}
     for s in project.samples.all():
-        samples[s.id] = {"id": str(s.id), "prefix": s.prefix, "channels": dict.fromkeys(CHANNELS)}
+        version = region_versions.get(str(s.id))
+        samples[s.id] = {"id": str(s.id), "prefix": s.prefix, "channels": dict.fromkeys(CHANNELS),
+                         "region": {"version": version} if version else None}
     for img in images:
         samples[img.sample_id]["channels"][img.channel] = image_json(img)
     return sorted(samples.values(), key=lambda s: _prefix_sort_key(s["prefix"]))
@@ -117,6 +123,7 @@ def project_status(request, project_id):
     state = UserQueueState.objects.filter(user=request.user).first()
     return {
         "images": images,
+        "regions": regions.current_versions(project),
         "queue": queue.project_queue_rows(project, request.user),
         "segmenting_paused": bool(state and state.segmenting_paused),
         "gpu_paused": QueueState.get().gpu_paused,
@@ -139,6 +146,7 @@ UI_STATE_VALIDATORS = {
     "zoom_multiplier": lambda v: isinstance(v, (int, float)) and 0.001 <= v <= 10_000,
     "selection_style": lambda v: v in ("lasso", "rectangle"),
     "draw_style": lambda v: v in ("freehand", "polygon"),
+    "show_filtered": lambda v: isinstance(v, bool),
 }
 
 
@@ -158,11 +166,51 @@ def ui_state(request, project_id):
 # --------------------------------------------------------------------------- #
 # Cells
 # --------------------------------------------------------------------------- #
+CELL_FIELDS = ("cell_id", "polygons", "centroid_x", "centroid_y", "area", "status", "filter_reason", "color",
+               "source", "edited")
+
+
 @api_view(["GET"])
 def image_cells(request, image_id):
+    """An image's cells. By default only the kept ones: filtered detections can
+    number in the thousands, and the review screen hides them unless asked
+    (?show=filtered for just those, ?show=all). `counts` and `max_id` always
+    cover every cell, so totals and new cell ids are right either way. The ETag
+    is the cells version, so reopening an unchanged image costs nothing."""
     image, _ = get_image_for(request.user, image_id)
-    cells = [c.as_dict() for c in image.cells.order_by("cell_id")]
-    return {"image_id": str(image.id), "version": image.cells_version, "cells": cells}
+    show = request.GET.get("show", "kept")
+    if show not in ("kept", "filtered", "all"):
+        raise ApiError(400, "invalid_request", "show must be kept, filtered or all")
+    etag = f'"{image.id}-{image.cells_version}-{show}"'
+    if request.headers.get("If-None-Match") == etag:
+        response = HttpResponse(status=304)
+        response["ETag"] = etag
+        return response
+
+    cells = image.cells.order_by("cell_id")
+    if show != "all":
+        cells = cells.filter(status=CellStatus.KEPT if show == "kept" else CellStatus.FILTERED)
+    stats = image.cells.aggregate(
+        n_total=Count("id"), n_kept=Count("id", filter=Q(status=CellStatus.KEPT)),
+        n_edited=Count("id", filter=Q(edited=True)),
+        n_filtered_edited=Count("id", filter=Q(edited=True, status=CellStatus.FILTERED)), top_id=Max("cell_id"))
+    payload = {
+        "image_id": str(image.id),
+        "version": image.cells_version,
+        "show": show,
+        "counts": {"kept": stats["n_kept"], "filtered": stats["n_total"] - stats["n_kept"],
+                   "total": stats["n_total"], "edited": stats["n_edited"],
+                   "filtered_edited": stats["n_filtered_edited"]},
+        "max_id": stats["top_id"] or 0,
+        "cells": [{"id": cid, "polygons": polygons, "centroid": [cx, cy], "area": area, "status": status,
+                   "filter_reason": reason or None, "color": color or None, "source": source, "edited": edited}
+                  for cid, polygons, cx, cy, area, status, reason, color, source, edited
+                  in cells.values_list(*CELL_FIELDS)],
+    }
+    response = JsonResponse(payload)
+    response["ETag"] = etag
+    response["Cache-Control"] = "private, no-cache"  # revalidate every time; 304 when unchanged
+    return response
 
 
 def _is_point(p) -> bool:
@@ -319,6 +367,74 @@ def retry_images(request):
             queue.enqueue(JobKind.PREPARE, request.user, image=image)
         retried.append(str(image.id))
     return {"retried": retried}
+
+
+# --------------------------------------------------------------------------- #
+# Region of interest (projects/regions.py)
+# --------------------------------------------------------------------------- #
+@api_view(["GET", "PUT"])
+def sample_region(request, sample_id):
+    """GET: the sample's region of interest as a PNG mask (404 if it has none),
+    or with ?outline=1 its edge as polygons. PUT (editors): save a newly painted
+    one, sent as the PNG body, with
+    ?base_version= the version it was painted over (0 for none). It's applied to
+    the sample's finished images straight away, and whatever was waiting for it
+    starts processing. Painting happens on SNAP, so it takes SNAP's edit lease."""
+    if request.method == "GET":
+        sample, _ = get_sample_for(request.user, sample_id)
+        region = regions.current(sample)
+        if region is None:
+            raise ApiError(404, "no_region", "This sample has no region of interest yet.")
+        as_outline = request.GET.get("outline") == "1"
+        etag = f'"{sample.id}-region-{region.version}{"-outline" if as_outline else ""}"'
+        if request.headers.get("If-None-Match") == etag:
+            response = HttpResponse(status=304)
+        elif as_outline:
+            response = JsonResponse({"version": region.version, "polygons": regions.outline(region)})
+        else:
+            response = HttpResponse(bytes(region.mask), content_type="image/png")
+        response["ETag"] = etag
+        response["Cache-Control"] = "private, no-cache"
+        return response
+
+    sample, _ = get_sample_for(request.user, sample_id, Role.EDITOR)
+    try:
+        base_version = int(request.GET.get("base_version", "0"))
+    except ValueError as exc:
+        raise ApiError(400, "invalid_request", "base_version must be a number") from exc
+    snap = sample.images.filter(channel="SNAP").first()
+    if snap is None:
+        raise ApiError(409, "no_snap", "Add this sample's SNAP image first: the region is painted on it.")
+    if not snap.width or not snap.height or snap.status in (ImageStatus.PREPARING, ImageStatus.ERROR):
+        raise ApiError(409, "not_ready", "The SNAP image isn't ready to paint on yet.")
+    scale, mask_w, mask_h = regions.mask_size(snap.width, snap.height)
+    try:
+        mask = regions.decode(request.body, (mask_w, mask_h))
+    except ValueError as exc:
+        raise ApiError(400, "invalid_region", str(exc)) from exc
+    if not mask.any():
+        raise ApiError(400, "empty_region", "Paint the tissue to count in first.")
+
+    with transaction.atomic():
+        snap = Image.objects.select_for_update().get(pk=snap.pk)
+        _check_lock(snap, request.user)
+        region = Region.objects.select_for_update().filter(sample=sample).first()
+        known = region.version if region and (region.width, region.height) == (snap.width, snap.height) else 0
+        if base_version != known:
+            raise ApiError(409, "version_conflict", "Someone else changed this region since you opened it.",
+                           version=known)
+        if region is None:
+            region = Region(sample=sample, version=1)
+        else:
+            region.version += 1
+        region.mask = regions.encode(mask)
+        region.scale, region.width, region.height = scale, snap.width, snap.height
+        region.snap_sha256 = snap.sha256
+        region.updated_by = request.user
+        region.save()
+    updated = regions.apply(region)
+    queued = regions.queue_waiting(sample, request.user)
+    return {"version": region.version, "queued": queued, "updated": updated}
 
 
 # --------------------------------------------------------------------------- #

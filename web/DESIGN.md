@@ -90,10 +90,14 @@ browser ── HTTPS ── Cloudflare ── Tunnel ── cloudflared ─┐  
 - `projects.Membership` holds a collaborator's role on someone else's project
   (`editor` or `viewer`); the owner's role is implicit.
 - `projects.Sample` is one prefix per project, e.g. `A3`.
+- `projects.Region` is a sample's region of interest, painted on its SNAP image
+  (see "Filtering after Cellpose"): a 1-bit PNG `mask` at 1/`scale` of the
+  image, the SNAP `width`/`height` and `snap_sha256` it was painted on (so
+  regions can later train a model to find tissue), `version`, `updated_by`.
 - `projects.Image` is one channel file: filename, channel, sha256, size,
-  `client_mtime`, width, height, `status` (`preparing`, `queued`, `segmenting`,
-  `done`, `error`), `error`, `tiles_rev`, `tile_levels`, `cells_version`,
-  `segmentation_params`.
+  `client_mtime`, width, height, `status` (`preparing`, `needs_region`, `queued`,
+  `segmenting`, `done`, `error`), `error`, `tiles_rev`, `tile_levels`,
+  `cells_version`, `segmentation_params`.
 - `projects.Cell` is one row per detection: `(image, cell_id)` unique, plus
   `polygons`, `centroid`, `area`, `status`, `filter_reason`, `source`, `edited`,
   `color`, `edited_by`, `edited_at`. The schema matches the `.cells.json` review
@@ -127,13 +131,50 @@ The GPU worker picks the next job like this:
 
 The CPU worker runs `prepare` and `export` jobs oldest-first. `prepare` verifies
 the sha256, reads dimensions, builds tiles, then queues segmentation, unless
-the image's cells were imported from its folder's review files.
+the image's cells were imported from its folder's review files. Segmentation
+only starts once the sample has its region of interest: until someone paints it,
+the image waits as `needs_region`, and saving the region queues it.
 
 If a worker restarts, it re-queues whatever it was running once (`attempts`),
 then marks it as failed.
 
 Wait estimates use the median seconds-per-megapixel of the last 50 finished
 segmentations.
+
+## Filtering after Cellpose
+
+Cellpose finds far more objects than there are cells: on images a reviewer fully
+corrected by hand, 98% of CCK detections, 87% of CHR and about half of SNAP were
+not cells, most of them out in the empty background around the tissue. Every
+detection is kept in the database, but those these steps reject are marked
+`filtered`, with a plain reason, and the review screen hides them unless
+**View › Show Filtered Outlines** is on.
+
+1. **Region of interest** (`projects/regions.py`). Before a sample is segmented,
+   someone paints the tissue to count in on its SNAP image: Region mode in the
+   review screen, a mask brush (paint, erase with ⌥, resize with [ ]) and a lasso
+   fill. The three channels are the same field of view, so the one region covers
+   SNAP, CCK and CHR. Until it's saved, the sample's images wait (`needs_region`)
+   and the Samples list marks the sample with an asterisk; saving it queues them.
+   Detections whose centre is outside it are filtered as `outside region`, right
+   after segmentation and again whenever the region is redrawn, which never
+   needs another segmentation. Cells a person drew, rescanned or decided on are
+   never touched. A SNAP replaced by a file of another size needs a new region.
+   Regions are kept with the SNAP file they were painted on, so they can later
+   train a model to find the tissue.
+2. **Safeguards** (`settings.CELLCOUNTS_CELL_RULES`, `segmentation.filter_rules`)
+   for what's left inside the tissue: too dim (`dim`, mean brightness), too small
+   (`small`, pixels) or too round (`round`, 4π·area/perimeter² near 1). CCK has
+   many small, bright, round specks in the tissue (brightness under 400, under
+   800 px, roundness over 0.90); CHR and SNAP have few, so theirs are gentle
+   (under 80, under 400 px, over 0.92). Learned from the corrected images: inside
+   the tissue they removed 80% of CCK's false detections, about 60% of CHR's and
+   20% of SNAP's, for 1 of 68 real CCK cells, 1 of 203 CHR and 2 of 627 SNAP.
+
+The older brightness-versus-background and "isolated" filters are off: the
+background is mostly pure black, so the first removed nothing, and real CCK and
+CHR cells are sparse, so the second hid most of them. `manage.py resegment`
+re-segments unreviewed images so the current safeguards apply to them.
 
 ## Notifications
 
@@ -183,16 +224,19 @@ Scan, then hash, then upload:
 It's a single page per project:
 
 - **Menu bar:** File (Open Project…, Add Images…, Export Data…, Project Settings…,
-  where sharing lives), View (Show Review, Show GPU Queue, Show Log, Fit to
-  Window), Process (Stop/Start Uploads, Stop/Start Segmenting, Retry Failed
+  where sharing lives), View (Show Review, Show GPU Queue, Show Log, Show/Hide
+  Filtered Outlines, Show/Hide Region of Interest, Fit to Window), Process
+  (Stop/Start Uploads, Stop/Start Segmenting, Paint Next Region, Retry Failed
   Images), plus the account menu on the right (Settings…, Manage Users… for
   admins, Sign Out).
-- **Toolbar:** mode (Review / Draw / Delete / Rescan), Select (Lasso / Rectangle),
-  Draw (Freehand / Polygon), Mode: Outline/Mask, channel colors, − / Fit / +.
-- **Left:** Samples (rows with SNAP/CCK/CHR readiness dots) above Queue (breathing
-  rows, Ctrl/Shift multi-select, ▲ ▲▲ ▼ ▼▼).
+- **Toolbar:** mode (Review / Draw / Delete / Rescan / Region), Select (Lasso /
+  Rectangle), Draw (Freehand / Polygon), Mode: Outline/Mask, channel colors,
+  − / Fit / +.
+- **Left:** Samples (rows with SNAP/CCK/CHR readiness dots, and an asterisk on
+  samples waiting for their region of interest) above Queue (breathing rows,
+  Ctrl/Shift multi-select, ▲ ▲▲ ▼ ▼▼).
 - **Center:** SNAP | CCK | CHR | Composite tabs over a dark canvas.
-- **Right:** filename, counts, instructions, rescan controls.
+- **Right:** filename, counts, instructions, rescan controls, region controls.
 - **Bottom:** status message and connection light (Idle / Connecting… / Connected /
   Processing… / Error).
 
@@ -203,6 +247,17 @@ library, so the look and interaction are entirely its own.
 
 Edits save as small batched operations a second after the last change. Undo/redo
 lives in the browser per image (Ctrl/⌘+Z, Ctrl/⌘+Shift+Z).
+
+Region mode paints a sample's region of interest on its SNAP tab
+(`regionMask.ts`): a mask canvas the size the server keeps (long side at most
+2048 px), a round brush (Paint/Erase, ⌥ flips it, [ ] resizes, X swaps, B/L pick
+brush or lasso), a lasso that fills or cuts the area dragged around, Fill All /
+Clear All, and undo/redo per stroke. Painted areas are tinted while painting.
+Opening a sample that waits for its region starts Region mode on SNAP; Save
+Region (⌘S) sends the mask, and Save & Next › goes on to the next sample that
+needs one. Leaving a sample with unsaved painting asks first. Elsewhere the
+outside of the region is darkened and its edge drawn, on every channel and the
+Composite.
 
 ## JSON API
 
@@ -215,15 +270,17 @@ a matching status code. IDs are UUIDs (cells use integer `id`s, unique per image
 | Method | Path | Notes |
 | --- | --- | --- |
 | GET | `/api/projects/<pid>/` | Bootstrap: project, your role, samples with their per-channel images, your UI state |
-| GET | `/api/projects/<pid>/status` | Poll (2 s): image statuses/versions plus this project's queue rows |
+| GET | `/api/projects/<pid>/status` | Poll (2 s): image statuses/versions, each sample's region version, and this project's queue rows |
 | GET | `/api/projects/<pid>/samples` | The sample list again, refetched when a poll shows an image the page hasn't seen |
 | PUT | `/api/projects/<pid>/ui-state` | Save UI state |
-| GET | `/api/images/<iid>/cells` | `{version, cells}` |
+| GET | `/api/images/<iid>/cells` | `{version, counts, max_id, cells}`: kept cells only unless `?show=filtered` or `?show=all`; `counts` and `max_id` cover every cell. ETag is the cells version (304 when unchanged) |
 | POST | `/api/images/<iid>/cells/ops` | `{base_version, ops}` → `{version}`; needs edit role; 409 `version_conflict` if stale, 423 if someone else holds the lease |
 | POST | `/api/images/<iid>/lock` | Acquire/renew lease → `{held_by_me, holder}` |
 | DELETE | `/api/images/<iid>/lock` | Release |
 | POST | `/api/images/retry` | `{image_ids}` re-queues failed images |
 | GET | `/api/samples/<sid>/composite` | Coexpression `{pairs, cck_ids, chr_ids, snap_kept, rate_pct}` |
+| GET | `/api/samples/<sid>/region` | The region of interest as a PNG mask (404 if none); `?outline=1` gives its edge as `{version, polygons}`. ETag is the version |
+| PUT | `/api/samples/<sid>/region?base_version=` | Save a painted region (PNG body, the size `regions.mask_size` gives) → `{version, queued, updated}`; needs edit role and SNAP's lease; 409 `version_conflict` if someone else saved since, 400 if empty or the wrong size |
 
 Image object:
 

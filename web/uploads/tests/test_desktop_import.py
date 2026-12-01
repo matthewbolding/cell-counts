@@ -25,7 +25,7 @@ from processing.export import build_export_rows
 from processing.models import Job, JobKind
 from processing.worker import Worker
 from projects.models import Image, ImageStatus, Project
-from uploads.tests.helpers import TEST_CHUNK, post_json, sha, tiff_bytes, upload
+from uploads.tests.helpers import TEST_CHUNK, paint_whole, post_json, sha, tiff_bytes, upload
 
 pytestmark = pytest.mark.django_db
 
@@ -76,7 +76,7 @@ def normalize(cells: list[dict]) -> list[dict]:
 
 
 def web_cells(client, image: Image) -> list[dict]:
-    return client.get(reverse("projects:api_image_cells", args=[image.id])).json()["cells"]
+    return client.get(reverse("projects:api_image_cells", args=[image.id]) + "?show=all").json()["cells"]
 
 
 def test_desktop_folder_arrives_intact(tmp_path, login, user, project):
@@ -150,6 +150,7 @@ def test_web_edits_are_never_overwritten(tmp_path, login, user, project):
     data = (folder / "A1_CCK.tif").read_bytes()
     upload(client, project, "A1_CCK.tif", data, last_modified=1)
     Worker("cpu", poll_seconds=0).run(once=True)
+    paint_whole(Image.objects.get().sample)
     Worker("gpu", poll_seconds=0).run(once=True)
     image = Image.objects.get()
 

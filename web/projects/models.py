@@ -87,8 +87,31 @@ class Sample(models.Model):
         return self.prefix
 
 
+class Region(models.Model):
+    """A sample's region of interest: the tissue to count in. Someone paints it on
+    the SNAP image before the sample is segmented; CCK and CHR are the same field
+    of view, so it covers all three channels (projects/regions.py). Kept as a
+    1-bit PNG mask at 1/`scale` of the SNAP image's size, with the SNAP file it
+    was painted on, so painted regions can later serve as training data."""
+
+    sample = models.OneToOneField(Sample, on_delete=models.CASCADE, related_name="region", primary_key=True)
+    mask = models.BinaryField()
+    scale = models.PositiveSmallIntegerField()
+    width = models.PositiveIntegerField()   # the SNAP image's size when the region was painted
+    height = models.PositiveIntegerField()
+    snap_sha256 = models.CharField(max_length=64)
+    version = models.PositiveIntegerField(default=1)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL, related_name="+")
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def __str__(self) -> str:
+        return f"region of {self.sample}"
+
+
 class ImageStatus(models.TextChoices):
     PREPARING = "preparing", "Preparing"     # uploaded; verifying hash and building tiles
+    NEEDS_REGION = "needs_region", "Needs region"  # prepared; waiting for its sample's region of interest
     QUEUED = "queued", "Queued"              # waiting for the GPU
     SEGMENTING = "segmenting", "Segmenting"
     DONE = "done", "Done"

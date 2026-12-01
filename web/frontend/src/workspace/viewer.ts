@@ -29,6 +29,7 @@ export interface PointerInfo {
   y: number;
   shift: boolean;
   ctrl: boolean; // Ctrl, or ⌘ on macOS
+  alt: boolean; // Alt / ⌥
 }
 
 export interface GestureHandler {
@@ -36,6 +37,8 @@ export interface GestureHandler {
   drag(p: PointerInfo): void;
   release(p: PointerInfo): void;
   cancel(): void;
+  /** The pointer moving over the canvas with no button down (null: it left). */
+  hover?(p: PointerInfo | null): void;
   /** Live feedback (drag rectangle, lasso, in-progress polygon) in screen px. */
   drawFeedback(ctx: CanvasRenderingContext2D, view: Viewport): void;
 }
@@ -81,6 +84,7 @@ export class Viewer {
     this.canvas.addEventListener("pointermove", (e) => this.onPointerMove(e));
     this.canvas.addEventListener("pointerup", (e) => this.onPointerUp(e));
     this.canvas.addEventListener("pointercancel", (e) => this.onPointerCancel(e));
+    this.canvas.addEventListener("pointerleave", () => this.gestures?.hover?.(null));
     this.canvas.addEventListener("contextmenu", (e) => e.preventDefault());
     this.canvas.addEventListener("auxclick", (e) => e.preventDefault());
   }
@@ -187,7 +191,7 @@ export class Viewer {
   private info(e: PointerEvent): PointerInfo {
     const [sx, sy] = this.local(e);
     const [x, y] = this.view.screenToImage(sx, sy);
-    return { sx, sy, x, y, shift: e.shiftKey, ctrl: e.ctrlKey || e.metaKey };
+    return { sx, sy, x, y, shift: e.shiftKey, ctrl: e.ctrlKey || e.metaKey, alt: e.altKey };
   }
 
   private onPointerDown(e: PointerEvent): void {
@@ -223,6 +227,7 @@ export class Viewer {
       return;
     }
     if (this.leftPointer === e.pointerId) this.gestures?.drag(this.info(e));
+    else if (this.leftPointer === null && this.scene.image) this.gestures?.hover?.(this.info(e));
   }
 
   private onPointerUp(e: PointerEvent): void {

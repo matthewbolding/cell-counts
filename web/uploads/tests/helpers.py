@@ -64,3 +64,18 @@ def upload(client, project, name, data, *, last_modified=1_700_000_000_000, repl
         return client.post(url)
     payload = gzip.compress(json.dumps({"imported_cells": imported}).encode())
     return client.post(url, payload, content_type="application/json", HTTP_CONTENT_ENCODING="gzip")
+
+
+def paint_whole(sample, user=None) -> None:
+    """The simplest region of interest a person can paint: the whole image (SNAP,
+    or whichever channel the sample has). Like saving a region in the review
+    screen, it starts whatever was waiting for one."""
+    from projects import regions
+    from projects.models import Region
+
+    image = sample.images.filter(channel="SNAP").first() or sample.images.first()
+    scale, w, h = regions.mask_size(image.width, image.height)
+    Region.objects.update_or_create(sample=sample, defaults={
+        "mask": regions.encode(np.ones((h, w), dtype=bool)), "scale": scale, "width": image.width,
+        "height": image.height, "snap_sha256": image.sha256})
+    regions.queue_waiting(sample, user or sample.project.owner)

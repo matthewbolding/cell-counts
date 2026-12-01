@@ -17,7 +17,8 @@ import {
 import { clear, el } from "./dom";
 import { clickSelection, type Move } from "./queueOrder";
 
-export type Readiness = "not_ready" | "processing" | "ready";
+/** waiting: prepared, but its sample's region of interest hasn't been painted yet. */
+export type Readiness = "not_ready" | "processing" | "waiting" | "ready";
 
 // --------------------------------------------------------------------------- //
 // Samples
@@ -25,6 +26,7 @@ export type Readiness = "not_ready" | "processing" | "ready";
 interface SampleRow {
   row: HTMLElement;
   dots: Record<Channel, HTMLElement>;
+  star: HTMLElement;
 }
 
 export class SamplesPanel {
@@ -58,29 +60,56 @@ export class SamplesPanel {
         dots[ch] = dot;
         dotWrap.append(dot);
       }
+      const star = el("span", { class: "ws-needs-region", attrs: { hidden: "", "aria-label": "needs its region" },
+        title: "Needs its region of interest: paint it on the SNAP image before it can be processed." }, asterisk());
       const row = el("div", { class: "ws-row", attrs: { role: "option" }, on: { click: () => this.onSelect(prefix, null) } },
-        el("span", { class: "ws-row-label", text: prefix }), dotWrap);
-      this.rows.set(prefix, { row, dots });
+        el("span", { class: "ws-row-label", text: prefix }), star, dotWrap);
+      this.rows.set(prefix, { row, dots, star });
       this.list.append(row);
     }
   }
 
   update(readiness: (prefix: string, channel: Channel) => Readiness, selected: string | null): void {
-    for (const [prefix, { row, dots }] of this.rows) {
+    for (const [prefix, { row, dots, star }] of this.rows) {
       const isSelected = prefix === selected;
       row.classList.toggle("selected", isSelected);
       row.setAttribute("aria-selected", String(isSelected));
+      let waiting = false;
       for (const ch of CHANNELS) {
         const state = readiness(prefix, ch);
-        dots[ch].className = `dot${state === "ready" ? " ready" : state === "processing" ? " processing" : ""}`;
-        dots[ch].title = `${ch}: ${state === "ready" ? "done" : state === "processing" ? "in progress" : "not ready"}`;
+        waiting ||= state === "waiting";
+        dots[ch].className = `dot${state === "not_ready" ? "" : ` ${state}`}`;
+        dots[ch].title = `${ch}: ${state === "ready" ? "done" : state === "processing" ? "in progress"
+          : state === "waiting" ? "waiting for the region of interest" : "not ready"}`;
       }
+      star.hidden = !waiting;
     }
   }
 
   scrollTo(prefix: string): void {
     this.rows.get(prefix)?.row.scrollIntoView({ block: "nearest" });
   }
+}
+
+/** A six-spoke asterisk drawn to the dots' size, so it sits centred beside them
+ * whatever the font (a typed "*" rides high on the line). */
+function asterisk(): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  for (const [k, v] of Object.entries({ viewBox: "-5 -5 10 10", width: "10", height: "10", "aria-hidden": "true" })) {
+    svg.setAttribute(k, v);
+  }
+  for (const degrees of [90, 30, 150]) {
+    const a = (degrees * Math.PI) / 180;
+    const line = document.createElementNS(ns, "line");
+    const [x, y] = [4 * Math.cos(a), 4 * Math.sin(a)].map((v) => v.toFixed(3));
+    line.setAttribute("x1", x);
+    line.setAttribute("y1", y);
+    line.setAttribute("x2", String(-Number(x)));
+    line.setAttribute("y2", String(-Number(y)));
+    svg.append(line);
+  }
+  return svg;
 }
 
 // --------------------------------------------------------------------------- //

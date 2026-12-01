@@ -16,8 +16,8 @@ from django.urls import reverse
 from core import storage
 from processing.models import Export, Job, JobKind, JobStatus
 from processing.worker import Worker
-from projects.models import Cell, Image, ImageStatus, Project
-from uploads.tests.helpers import TEST_CHUNK, post_json, tiff_bytes, upload
+from projects.models import Cell, Image, ImageStatus, Project, Sample
+from uploads.tests.helpers import TEST_CHUNK, paint_whole, post_json, tiff_bytes, upload
 
 pytestmark = pytest.mark.django_db
 
@@ -37,7 +37,10 @@ def run(resource: str) -> int:
 
 
 def process_all() -> None:
+    """Prepare everything, paint each sample's region (the whole image), segment."""
     run("cpu")
+    for sample in Sample.objects.filter(images__status=ImageStatus.NEEDS_REGION).distinct():
+        paint_whole(sample)
     run("gpu")
 
 
@@ -48,7 +51,12 @@ def test_upload_to_cells(login, user, project):
 
     assert run("cpu") == 1
     image.refresh_from_db()
-    assert (image.width, image.height, image.status) == (900, 600, ImageStatus.QUEUED)
+    # Prepared, then waiting for its region of interest before it can be segmented.
+    assert (image.width, image.height, image.status) == (900, 600, ImageStatus.NEEDS_REGION)
+    assert run("gpu") == 0
+    paint_whole(image.sample)
+    image.refresh_from_db()
+    assert image.status == ImageStatus.QUEUED
     assert image.tile_levels == 2 and image.tiles_rev == image.sha256[:12]
     tiles_dir = storage.tiles_dir(image.id, image.tiles_rev)
     assert sorted(p.name for p in (tiles_dir / "0").iterdir()) == ["0_0.png", "0_1.png", "1_0.png", "1_1.png"]
@@ -59,7 +67,8 @@ def test_upload_to_cells(login, user, project):
     assert image.status == ImageStatus.DONE and image.cells_version == 1
     kept = image.cells.filter(status="kept").count()
     assert kept > 40
-    assert Job.objects.get(kind=JobKind.SEGMENT).result == {"n_cells": image.cells.count(), "n_kept": kept}
+    assert Job.objects.get(kind=JobKind.SEGMENT).result == {
+        "n_cells": image.cells.count(), "n_kept": kept, "n_outside_region": 0}
 
     # The review screen sees it.
     status = client.get(reverse("projects:api_project_status", args=[project.id])).json()
@@ -90,13 +99,14 @@ def test_replacement_during_segmentation_drops_stale_results(login, user, projec
     client = login(user)
     upload(client, project, "A1_SNAP.tif", tiff_bytes(seed=1))
     run("cpu")
+    paint_whole(Image.objects.get().sample)
 
     from processing import segmentation
 
     real_run = segmentation.run
 
-    def run_then_replace(model, gray, params=None):
-        result = real_run(model, gray, params)
+    def run_then_replace(model, gray, params=None, rules=None):
+        result = real_run(model, gray, params, rules=rules)
         # A new upload of different content lands while the GPU is busy.
         upload(client, project, "A1_SNAP.tif", tiff_bytes(seed=9), replace=True)
         return result
