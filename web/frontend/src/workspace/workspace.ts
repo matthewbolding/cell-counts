@@ -291,7 +291,7 @@ export class Workspace implements InteractionHost {
           { label: "Show Review", action: () => this.setView("review"), enabled: () => this.view !== "review" },
           { label: "Show GPU Queue", action: () => this.setView("queue"), enabled: () => this.view !== "queue" },
           { label: "Show Log", action: () => this.setView("log"), enabled: () => this.view !== "log" },
-          { label: () => (this.showFiltered ? "Hide Filtered Outlines" : "Show Filtered Outlines"),
+          { label: () => (this.showFiltered ? "Hide Not-Cell Outlines" : "Show Not-Cell Outlines"),
             action: () => void this.toggleFiltered(), enabled: () => this.view === "review" && !this.viewingComposite,
             separatorBefore: true },
           { label: () => (this.showRegion ? "Hide Region of Interest" : "Show Region of Interest"),
@@ -660,7 +660,8 @@ export class Workspace implements InteractionHost {
     if (image.status === "done" && (!store || store.imageId !== image.id)) {
       if (beforeStatus !== "done") this.log.append(`${image.filename} finished processing.`);
       this.selectImage(this.prefix, this.channel, true);
-    } else if (store && image.cells_version > store.version && !this.saver.isDirty(image.id) && !this.rescanReview) {
+    } else if (store && !this.saver.isDirty(image.id) && !this.rescanReview && (image.cells_version > store.version
+        || (this.sample(this.prefix)?.region?.version ?? 0) > store.regionVersion)) {
       await this.reloadCells(image, "Updated with the latest saved changes.");
     } else if (beforeStatus !== image.status) {
       this.updateScene();
@@ -790,7 +791,9 @@ export class Workspace implements InteractionHost {
     const seq = ++this.loadSeq;
     const cached = this.storeCache.get(image.id);
     let store: CellStore;
-    if (cached && (keepEdits || cached.version >= image.cells_version || this.saver.isDirty(image.id))) {
+    const regionVersion = this.sample(this.prefix)?.region?.version ?? 0;
+    if (cached && (keepEdits || this.saver.isDirty(image.id)
+        || (cached.version >= image.cells_version && cached.regionVersion >= regionVersion))) {
       store = cached;
     } else {
       try {
@@ -823,7 +826,7 @@ export class Workspace implements InteractionHost {
   }
 
   private get showFiltered(): boolean {
-    return this.ui.show_filtered ?? false;
+    return !this.ui.hide_filtered;
   }
 
   /** The filtered cells the server held back, fetched the first time they're shown. */
@@ -836,9 +839,9 @@ export class Workspace implements InteractionHost {
     }
   }
 
-  /** View › Show/Hide Filtered Outlines: remembered per person, for every image. */
+  /** View › Show/Hide Not-Cell Outlines: remembered per person, for every image. */
   private async toggleFiltered(): Promise<void> {
-    this.saveUi({ show_filtered: !this.showFiltered });
+    this.saveUi({ hide_filtered: this.showFiltered });
     for (const store of this.storeCache.values()) store.showFiltered = this.showFiltered;
     if (this.showFiltered && this.store?.filteredUnloaded) await this.loadFiltered(this.store);
     this.updateScene();
@@ -965,7 +968,12 @@ export class Workspace implements InteractionHost {
       const rect = expand(view.visibleRect(), 12 / view.scale);
       const mode: RenderMode = this.ui.render_mode ?? "outline";
       if (this.rescanReview) {
+        // What's already there, so nothing is accepted twice.
+        if (this.store && this.channel) {
+          drawCells(ctx, this.store.query(rect), view.scale, { mode: "outline", color: this.colorOf(this.channel) });
+        }
         const { pending, accepted } = this.rescanReview.split();
+        drawCells(ctx, this.rescanReview.acceptedElsewhere(), view.scale, { mode: "mask", color: RESCAN_ACCEPTED_COLOR, allKept: true });
         drawCells(ctx, pending, view.scale, { mode: "outline", color: RESCAN_PROPOSED_COLOR, allKept: true });
         drawCells(ctx, accepted, view.scale, { mode: "mask", color: RESCAN_ACCEPTED_COLOR, allKept: true });
       } else if (this.viewingComposite && this.composite) {
@@ -1000,7 +1008,7 @@ export class Workspace implements InteractionHost {
     if (this.rescanReview) {
       const r = this.rescanReview;
       const c = r.current;
-      l.title.textContent = `Rescan ${r.index + 1}/${r.combos.length}  (diameter=${c.diameter}, cellprob=${c.cellprob_threshold})`;
+      l.title.textContent = `Rescan ${r.index + 1}/${r.combos.length}  (diameter ${c.diameter}, cell probability ${c.cellprob_threshold})`;
       l.counts.textContent = `${(c.cells ?? []).length} proposed here\n${r.accepted.size} accepted (all combos)`;
       return;
     }

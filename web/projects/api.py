@@ -146,7 +146,10 @@ UI_STATE_VALIDATORS = {
     "zoom_multiplier": lambda v: isinstance(v, (int, float)) and 0.001 <= v <= 10_000,
     "selection_style": lambda v: v in ("lasso", "rectangle"),
     "draw_style": lambda v: v in ("freehand", "polygon"),
-    "show_filtered": lambda v: isinstance(v, bool),
+    "hide_filtered": lambda v: isinstance(v, bool),
+    "show_region": lambda v: isinstance(v, bool),
+    "region_tool": lambda v: v in ("brush", "lasso"),
+    "region_brush": lambda v: isinstance(v, (int, float)) and 0 < v <= 1,
 }
 
 
@@ -172,35 +175,44 @@ CELL_FIELDS = ("cell_id", "polygons", "centroid_x", "centroid_y", "area", "statu
 
 @api_view(["GET"])
 def image_cells(request, image_id):
-    """An image's cells. By default only the kept ones: filtered detections can
-    number in the thousands, and the review screen hides them unless asked
-    (?show=filtered for just those, ?show=all). `counts` and `max_id` always
-    cover every cell, so totals and new cell ids are right either way. The ETag
-    is the cells version, so reopening an unchanged image costs nothing."""
+    """An image's cells: the kept ones (default), the filtered ones
+    (?show=filtered) or both (?show=all). Filtered cells outside the sample's
+    region of interest are never sent: there can be thousands, and nobody reviews
+    them. `counts` covers what can be shown (`outside` is how many filtered cells
+    were left out) and `max_id` every cell, so new cell ids are safe. The ETag is
+    the cells and region versions, so reopening an unchanged image costs nothing."""
     image, _ = get_image_for(request.user, image_id)
     show = request.GET.get("show", "kept")
     if show not in ("kept", "filtered", "all"):
         raise ApiError(400, "invalid_request", "show must be kept, filtered or all")
-    etag = f'"{image.id}-{image.cells_version}-{show}"'
+    region = regions.current(image.sample)
+    region_version = region.version if region else 0
+    etag = f'"{image.id}-{image.cells_version}-{region_version}-{show}"'
     if request.headers.get("If-None-Match") == etag:
         response = HttpResponse(status=304)
         response["ETag"] = etag
         return response
 
+    outside = regions.outside_ids(region, image)
     cells = image.cells.order_by("cell_id")
     if show != "all":
         cells = cells.filter(status=CellStatus.KEPT if show == "kept" else CellStatus.FILTERED)
+    if show != "kept" and outside:
+        cells = cells.exclude(cell_id__in=outside)
+    inside_edited = Q(edited=True) & ~Q(cell_id__in=outside)
     stats = image.cells.aggregate(
         n_total=Count("id"), n_kept=Count("id", filter=Q(status=CellStatus.KEPT)),
-        n_edited=Count("id", filter=Q(edited=True)),
-        n_filtered_edited=Count("id", filter=Q(edited=True, status=CellStatus.FILTERED)), top_id=Max("cell_id"))
+        n_edited=Count("id", filter=inside_edited),
+        n_filtered_edited=Count("id", filter=inside_edited & Q(status=CellStatus.FILTERED)), top_id=Max("cell_id"))
+    n_total = stats["n_total"] - len(outside)
     payload = {
         "image_id": str(image.id),
         "version": image.cells_version,
+        "region_version": region_version,
         "show": show,
-        "counts": {"kept": stats["n_kept"], "filtered": stats["n_total"] - stats["n_kept"],
-                   "total": stats["n_total"], "edited": stats["n_edited"],
-                   "filtered_edited": stats["n_filtered_edited"]},
+        "counts": {"kept": stats["n_kept"], "filtered": n_total - stats["n_kept"], "total": n_total,
+                   "edited": stats["n_edited"], "filtered_edited": stats["n_filtered_edited"],
+                   "outside": len(outside)},
         "max_id": stats["top_id"] or 0,
         "cells": [{"id": cid, "polygons": polygons, "centroid": [cx, cy], "area": area, "status": status,
                    "filter_reason": reason or None, "color": color or None, "source": source, "edited": edited}

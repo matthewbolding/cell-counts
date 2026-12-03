@@ -4,10 +4,11 @@
 // counts). Hit-testing: the smallest cell whose outline contains the point wins;
 // failing that, the nearest centroid within 10 screen px.
 //
-// Filtered detections can outnumber real cells a hundred to one, so they're
-// hidden unless `showFiltered` is on: not drawn, not clickable, not selectable.
-// The server doesn't even send them until they're asked for (addFiltered); the
-// store still counts them, and numbers new cells after all of them.
+// Filtered ("not a cell") detections are drawn grey and can be clicked back to
+// cells, unless `showFiltered` is off: then they're not drawn, clickable or
+// selectable, and the server doesn't send them until asked (addFiltered). Those
+// outside the region of interest are never sent. The store counts the ones not
+// sent yet, and numbers new cells after every cell the image has.
 
 import { bboxOf, pointInAnyRing, pointInPolygon } from "./geometry";
 import { GridIndex } from "./spatialIndex";
@@ -22,14 +23,17 @@ export interface CellEntry {
 export class CellStore {
   readonly imageId: string;
   version: number;
-  showFiltered = false;
+  showFiltered = true;
+  /** The region of interest the cells were chosen with; a newer one means reload. */
+  readonly regionVersion: number;
   private readonly entries = new Map<number, CellEntry>();
   private readonly index = new GridIndex<CellEntry>();
   /** Filtered cells the server hasn't sent yet (and how many of them were edited). */
   private unloaded = { filtered: 0, edited: 0 };
   private serverMaxId = 0;
 
-  constructor(imageId: string, version: number, cells: Cell[], loaded?: Pick<CellsResponse, "show" | "counts" | "max_id">) {
+  constructor(imageId: string, version: number, cells: Cell[], loaded?: Pick<CellsResponse, "show" | "counts" | "max_id" | "region_version">) {
+    this.regionVersion = loaded?.region_version ?? 0;
     this.imageId = imageId;
     this.version = version;
     for (const cell of cells) this.insert(cell);

@@ -233,7 +233,10 @@ def rescan(job: Job, ctx: WorkerContext) -> dict:
     if crop.size == 0:
         raise JobFailed("That region is outside the image.")
     params = {"diameter": job.params["diameter"], "cellprob_threshold": job.params["cellprob_threshold"]}
-    result = segmentation.run(ctx.model, crop, params)
+    # Brighten the dim cells first: they're what a rescan is for, and next to bright
+    # ones Cellpose misses them. On windows a reviewer had rescanned and then drawn
+    # in by hand, this found about half of those cells instead of a tenth.
+    result = segmentation.run(ctx.model, np.sqrt(np.clip(crop, 0, None).astype(np.float32)), params)
     return {
         "cells": segmentation.translate_cells(result["cells"], origin_x, origin_y),
         "diameter": params["diameter"],

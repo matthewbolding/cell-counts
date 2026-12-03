@@ -194,6 +194,36 @@ def test_repainting_reapplies_without_segmenting_again_and_keeps_peoples_work(lo
     assert all(c.filter_reason == regions.REASON for c in model if c.centroid_x < 300)
 
 
+def test_grey_outlines_are_sent_only_inside_the_region_whatever_their_reason(login, user, project):
+    client = login(user)
+    sample = uploaded_sample(client, project, channels=("SNAP",))
+    save_region(client, sample, half(left=True))
+    run("gpu")
+    snap = sample.images.get()
+    left = list(snap.cells.filter(centroid_x__lt=300).order_by("cell_id"))
+    right = list(snap.cells.filter(centroid_x__gt=300).order_by("cell_id"))
+    # A safeguard runs before the region, so background detections carry its reason too.
+    Cell.objects.filter(pk__in=[left[0].pk, right[0].pk]).update(status="filtered", filter_reason="dim")
+    Cell.objects.filter(pk=left[1].pk).update(status="filtered", edited=True)   # a person said: not a cell
+    Cell.objects.filter(pk=right[1].pk).update(status="filtered", edited=True)
+    Cell.objects.filter(pk=right[2].pk).update(status="kept", edited=True)      # kept by a person, outside
+    url = reverse("projects:api_image_cells", args=[snap.id])
+    body = client.get(url + "?show=filtered").json()
+    assert {c["id"] for c in body["cells"]} == {left[0].cell_id, left[1].cell_id}
+    everything = client.get(url + "?show=all")
+    body = everything.json()
+    assert {c["id"] for c in body["cells"]} == {c.cell_id for c in left} | {right[2].cell_id}
+    assert body["counts"] == {"kept": 15, "filtered": 2, "total": 17, "edited": 2, "filtered_edited": 1, "outside": 15}
+    assert body["max_id"] == max(c.cell_id for c in left + right)  # new ids stay clear of the ones not sent
+
+    # Redrawn over the right half: the grey ones shown follow it, even though no cell's reason says "outside".
+    save_region(client, sample, half(left=False), base_version=1)
+    again = client.get(url + "?show=all", HTTP_IF_NONE_MATCH=everything["ETag"])
+    assert again.status_code == 200 and again.json()["region_version"] == 2
+    grey = {c["id"] for c in again.json()["cells"] if c["status"] == "filtered"}
+    assert grey == {right[0].cell_id, right[1].cell_id}
+
+
 # --------------------------------------------------------------------------- #
 # Saving: who, what and when
 # --------------------------------------------------------------------------- #

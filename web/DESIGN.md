@@ -147,8 +147,11 @@ Cellpose finds far more objects than there are cells: on images a reviewer fully
 corrected by hand, 98% of CCK detections, 87% of CHR and about half of SNAP were
 not cells, most of them out in the empty background around the tissue. Every
 detection is kept in the database, but those these steps reject are marked
-`filtered`, with a plain reason, and the review screen hides them unless
-**View › Show Filtered Outlines** is on.
+`filtered`, with a plain reason. The review screen draws those inside the
+sample's region in grey, where a click turns one back into a cell (**View › Hide
+Not-Cell Outlines** hides them). Those outside the region are never sent: which
+side a cell is on is decided by its position, since most of the background is
+filtered as `dim`, `small` or `round` before the region is looked at.
 
 1. **Region of interest** (`projects/regions.py`). Before a sample is segmented,
    someone paints the tissue to count in on its SNAP image: Region mode in the
@@ -167,9 +170,9 @@ detection is kept in the database, but those these steps reject are marked
    (`small`, pixels) or too round (`round`, 4π·area/perimeter² near 1). CCK has
    many small, bright, round specks in the tissue (brightness under 400, under
    800 px, roundness over 0.90); CHR and SNAP have few, so theirs are gentle
-   (under 80, under 400 px, over 0.92). Learned from the corrected images: inside
-   the tissue they removed 80% of CCK's false detections, about 60% of CHR's and
-   20% of SNAP's, for 1 of 68 real CCK cells, 1 of 203 CHR and 2 of 627 SNAP.
+   (under 80, under 400 px, over 0.92). Learned from the corrected images. On
+   images reviewed since (December 2026), they hid at least 5% of the real CCK
+   cells Cellpose found (21 of 403), 0.5% of CHR and 0.2% of SNAP.
 
 The older brightness-versus-background and "isolated" filters are off: the
 background is mostly pure black, so the first removed nothing, and real CCK and
@@ -225,7 +228,7 @@ It's a single page per project:
 
 - **Menu bar:** File (Open Project…, Add Images…, Export Data…, Project Settings…,
   where sharing lives), View (Show Review, Show GPU Queue, Show Log, Show/Hide
-  Filtered Outlines, Show/Hide Region of Interest, Fit to Window), Process
+  Not-Cell Outlines, Show/Hide Region of Interest, Fit to Window), Process
   (Stop/Start Uploads, Stop/Start Segmenting, Paint Next Region, Retry Failed
   Images), plus the account menu on the right (Settings…, Manage Users… for
   admins, Sign Out).
@@ -273,7 +276,7 @@ a matching status code. IDs are UUIDs (cells use integer `id`s, unique per image
 | GET | `/api/projects/<pid>/status` | Poll (2 s): image statuses/versions, each sample's region version, and this project's queue rows |
 | GET | `/api/projects/<pid>/samples` | The sample list again, refetched when a poll shows an image the page hasn't seen |
 | PUT | `/api/projects/<pid>/ui-state` | Save UI state |
-| GET | `/api/images/<iid>/cells` | `{version, counts, max_id, cells}`: kept cells only unless `?show=filtered` or `?show=all`; `counts` and `max_id` cover every cell. ETag is the cells version (304 when unchanged) |
+| GET | `/api/images/<iid>/cells` | `{version, region_version, counts, max_id, cells}`: kept cells only unless `?show=filtered` or `?show=all`; filtered cells outside the region are never sent (`counts.outside` says how many); `max_id` covers every cell. ETag is the cells and region versions (304 when unchanged) |
 | POST | `/api/images/<iid>/cells/ops` | `{base_version, ops}` → `{version}`; needs edit role; 409 `version_conflict` if stale, 423 if someone else holds the lease |
 | POST | `/api/images/<iid>/lock` | Acquire/renew lease → `{held_by_me, holder}` |
 | DELETE | `/api/images/<iid>/lock` | Release |

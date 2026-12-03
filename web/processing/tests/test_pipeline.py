@@ -9,11 +9,13 @@ from __future__ import annotations
 import io
 import json
 
+import numpy as np
 import openpyxl
 import pytest
 from django.urls import reverse
 
 from core import storage
+from processing import images
 from processing.models import Export, Job, JobKind, JobStatus
 from processing.worker import Worker
 from projects.models import Cell, Image, ImageStatus, Project, Sample
@@ -281,3 +283,27 @@ def test_deleting_a_project_purges_its_files(login, user, project):
     run("cpu")
     assert not originals.exists() and not tiles.exists()
     assert json.loads(json.dumps(Job.objects.get(kind=JobKind.PURGE).result)) == {"removed": 2}
+
+
+def test_rescans_brighten_dim_cells(login, user, project, monkeypatch):
+    """Dim cells are what a rescan is for; Cellpose misses them next to bright ones."""
+    from processing import segmentation
+
+    client = login(user)
+    upload(client, project, "A1_SNAP.tif", tiff_bytes(shape=(400, 500), n_cells=60))
+    process_all()
+    image = Image.objects.get()
+    seen = []
+    real_run = segmentation.run
+
+    def watch(model, gray, *args, **kwargs):
+        seen.append(gray)
+        return real_run(model, gray, *args, **kwargs)
+
+    monkeypatch.setattr(segmentation, "run", watch)
+    response = post_json(client, reverse("processing:api_create_rescan", args=[image.id]),
+                         {"rect": [50, 60, 250, 260], "diameters": [30], "cellprobs": [0]})
+    assert response.status_code == 200, response.content
+    run("gpu")
+    original = images.load_grayscale(storage.original_path(project.id, image.id))[60:260, 50:250]
+    assert np.allclose(seen[0], np.sqrt(original.astype(np.float32)))

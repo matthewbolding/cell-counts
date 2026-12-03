@@ -4,6 +4,7 @@ loading of cells, and re-segmenting unreviewed work."""
 from __future__ import annotations
 
 import io
+import json
 
 import numpy as np
 import pytest
@@ -113,7 +114,7 @@ def test_cells_load_kept_only_with_counts_for_everything(login, user, project, s
     kept = client.get(url)
     body = kept.json()
     assert [c["id"] for c in body["cells"]] == [1]
-    assert body["counts"] == {"kept": 1, "filtered": 2, "total": 3, "edited": 1, "filtered_edited": 1}
+    assert body["counts"] == {"kept": 1, "filtered": 2, "total": 3, "edited": 1, "filtered_edited": 1, "outside": 0}
     assert body["max_id"] == 7  # new cells must not reuse a hidden filtered cell's number
     assert [c["id"] for c in client.get(url + "?show=filtered").json()["cells"]] == [3, 7]
     assert len(client.get(url + "?show=all").json()["cells"]) == 3
@@ -130,10 +131,12 @@ def test_cells_load_kept_only_with_counts_for_everything(login, user, project, s
 def test_view_choices_are_remembered(login, user, project):
     client = login(user)
     url = reverse("projects:api_ui_state", args=[project.id])
-    state = client.put(url, '{"show_filtered": true}', content_type="application/json")
-    assert state.json()["ui_state"]["show_filtered"] is True
-    state = client.put(url, '{"show_filtered": "yes"}', content_type="application/json").json()["ui_state"]
-    assert state["show_filtered"] is True  # invalid values are ignored
+    saved = {"hide_filtered": True, "show_region": False, "region_tool": "lasso", "region_brush": 0.05}
+    state = client.put(url, json.dumps(saved), content_type="application/json").json()["ui_state"]
+    assert saved.items() <= state.items()
+    bad = {"hide_filtered": "yes", "region_tool": "crayon", "region_brush": 9}
+    state = client.put(url, json.dumps(bad), content_type="application/json").json()["ui_state"]
+    assert saved.items() <= state.items()  # invalid values are ignored
 
 
 # --------------------------------------------------------------------------- #

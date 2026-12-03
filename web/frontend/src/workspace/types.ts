@@ -56,7 +56,8 @@ export interface UiState {
   zoom_multiplier?: number;
   selection_style?: SelectionStyle;
   draw_style?: DrawStyle;
-  show_filtered?: boolean;
+  /** Hide the grey not-cell outlines inside the region (View menu). */
+  hide_filtered?: boolean;
   /** Darken what's outside the region of interest while reviewing (View menu). */
   show_region?: boolean;
   region_tool?: "brush" | "lasso";
@@ -121,14 +122,18 @@ export interface CellCounts {
   total: number;
   edited: number;
   filtered_edited: number;
+  /** Filtered cells outside the region: never sent. */
+  outside: number;
 }
 
 export interface CellsResponse {
   image_id: string;
   version: number;
+  /** The region of interest these cells were chosen with (0: none). */
+  region_version: number;
   /** Which cells `cells` holds: kept (the default), filtered, or all. */
   show: "kept" | "filtered" | "all";
-  /** Always for every cell of the image, whichever were sent. */
+  /** For every cell that can be shown, whichever were sent. */
   counts: CellCounts;
   max_id: number;
   cells: Cell[];

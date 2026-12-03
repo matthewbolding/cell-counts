@@ -15,7 +15,7 @@ export const INSTRUCTIONS = [
   "Review: click toggles cell/not-cell; drag-select marks many at once.",
   "Draw: click to place vertices; double-click or Enter closes (needs ≥3 points); Esc cancels. Freehand: drag an outline.",
   "Delete: click a cell to remove it.",
-  "Rescan: drag a region to try other Cellpose parameters on just that crop.",
+  "Rescan: drag a box to look again for missed cells, with several settings.",
   `${shortcut("Z")} undoes, ${shortcut("Z", true)} redoes — any number of times, including whole drag-select `
     + "batches as one step.",
   `Hold the right mouse button to hide outlines/masks. Scroll to pan; ${isMac ? "⌘" : "Ctrl"}+scroll or pinch `
@@ -128,7 +128,7 @@ export function buildLayout(): Layout {
   const rescanDiscard = el("button", { text: "Discard Sweep", attrs: { type: "button" } });
   const rescanControls = el("div", { class: "ws-rescan", attrs: { hidden: "" } },
     el("div", { class: "ws-rescan-nav" }, rescanPrev, rescanNext), rescanMerge, rescanDiscard,
-    el("p", { class: "muted", text: "Click a proposed cell to accept/un-accept it. Esc also discards." }));
+    el("p", { class: "muted", text: "Yellow: suggested here (click to accept or un-accept). Solid green: accepted. Other outlines are already in the image. Esc also discards." }));
   const regionTool = radioGroup<RegionTool>("ws-region-tool", [["Brush", "brush"], ["Lasso", "lasso"]]);
   const regionAction = radioGroup<"paint" | "erase">("ws-region-action", [["Paint", "paint"], ["Erase", "erase"]]);
   const brushSize = el("input", { attrs: { type: "range", min: "0", max: "100", step: "1", "aria-label": "Brush size" } });

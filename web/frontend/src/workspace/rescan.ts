@@ -66,8 +66,13 @@ export async function askRescanParams(width: number, height: number): Promise<Re
 
   const body = el("div", { class: "ws-form" },
     el("p", {}, el("strong", { text: `Region: ${Math.round(width)} x ${Math.round(height)} px` })),
-    el("label", { text: "Diameter (px), comma-separated (0 = auto):" }), diameter,
-    el("label", { text: "Cell probability threshold, comma-separated:" }), cellprob,
+    el("p", { class: "muted", text: "Every diameter is tried with every cell probability. Separate values with commas." }),
+    el("label", { text: "Diameter:" }), diameter,
+    el("p", { class: "muted", text: "How far to zoom. 30 looks at the picture as it is; smaller numbers zoom in, "
+      + "for small cells; larger ones zoom out, for big or blurry cells." }),
+    el("label", { text: "Cell probability:" }), cellprob,
+    el("p", { class: "muted", text: "How picky to be. 0 is normal; below 0 also suggests spots it is less sure of; "
+      + "above 0 is stricter and usually finds very little." }),
     count);
 
   let result: RescanParams | null = null;
@@ -173,6 +178,12 @@ export class RescanReview {
       (this.accepted.has(this.key(e.cell.id)) ? accepted : pending).push(e);
     }
     return { pending, accepted };
+  }
+
+  /** Cells accepted under other settings: shown so none is accepted twice. */
+  acceptedElsewhere(): CellEntry[] {
+    const here = `${this.index}:`;
+    return entriesFor([...this.accepted].filter(([k]) => !k.startsWith(here)).map(([, a]) => a.cell));
   }
 
   acceptedHere(): number {

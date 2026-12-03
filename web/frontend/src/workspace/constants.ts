@@ -23,8 +23,10 @@ export const MIN_DRAG_POINT_PX = 3; // screen px between consecutive lasso/freeh
 export const DOUBLE_CLICK_MS = 400;
 export const DOUBLE_CLICK_SCREEN_PX = 5;
 export const MIN_RESCAN_SIZE = 10; // image px
-export const DEFAULT_RESCAN_DIAMETERS = "0, 15, 30";
-export const DEFAULT_RESCAN_CELLPROBS = "-2, 0, 2";
+// The settings that found the most cells reviewers had drawn by hand after a
+// rescan, best first. (0 is the same as 30, and above 0 almost nothing is found.)
+export const DEFAULT_RESCAN_DIAMETERS = "45, 30, 20, 15, 12";
+export const DEFAULT_RESCAN_CELLPROBS = "0, -1";
 export const MAX_RESCAN_COMBOS = 25;
 
 // Queue row colors

@@ -112,6 +112,17 @@ def inside(region: Region, mask: np.ndarray, image: Image, points) -> np.ndarray
     return mask[rows, cols]
 
 
+def outside_ids(region: Region | None, image: Image) -> set[int]:
+    """The cell_ids of the image's filtered cells that lie outside the region.
+    Decided by position: background detections are mostly filtered as dim, small
+    or round before the region is looked at, so their reason doesn't say."""
+    if region is None:
+        return set()
+    rows = list(image.cells.filter(status=CellStatus.FILTERED).values_list("cell_id", "centroid_x", "centroid_y"))
+    flags = inside(region, load(region), image, [(x, y) for _, x, y in rows])
+    return {cid for (cid, _, _), ok in zip(rows, flags, strict=True) if not ok}
+
+
 def filter_new_cells(cells: list[dict], image: Image) -> tuple[int, int | None]:
     """Filter freshly segmented cells (dicts, not saved yet) that are outside the
     sample's region. Returns (how many, the region version used, or None)."""

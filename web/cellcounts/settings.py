@@ -272,7 +272,7 @@ CELLCOUNTS_UPLOAD_CHUNK_SIZE = 32 * 1024 * 1024
 # 1 = a circle) to be cells are filtered (segmentation.filter_rules). Learned
 # from images a reviewer fully corrected by hand, for detections inside the
 # tissue: CCK has many small, bright, round specks there; CHR and SNAP have few,
-# so their rules are gentle (each lost under 0.5% of real cells). On in
+# so their rules are gentle (about 0.5% of real cells or fewer lost). On in
 # production; off in development, where the demo's synthetic cells are tiny
 # (CELLCOUNTS_FILTERING=1 turns it on).
 CELLCOUNTS_FILTERING = env_bool("CELLCOUNTS_FILTERING", not DEV)
